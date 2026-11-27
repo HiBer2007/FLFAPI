@@ -1,0 +1,136 @@
+---
+title: FLF API User Guide
+description: What FLF API is, which modules it contains, how to verify an installation, and what ordinary users need to know about versions and troubleshooting.
+audience: users
+package: flf-api
+version: 2.2.2.17
+toc: true
+---
+
+FLF API is the stable extension layer for HMCL. It is not a player-facing launcher and it does not add game content by itself. It lets Fabric mods loaded into HMCL extend the UI, accounts, downloads, launch behavior, and modpacks through relatively stable interfaces instead of depending directly on HMCL internals.
+
+For ordinary users, the key point is simple: **FLF API is the runtime foundation for many FLF ecosystem mods. The core module must be present; the features you see come from the mods you install.** This page explains what it is, which modules exist, how to verify that it works, and where to look when versions do not match.
+
+> 📷 Suggested image: a layered diagram showing "business mods → FLF API modules → HMCL adapter → HMCL", with the boundary between stable interfaces and internal implementation marked. (image pending)
+
+## 1. Why FLF API exists
+
+HMCL has no official plugin or extension API. FLFHMCL uses the Fabric runtime to let HMCL load ordinary Fabric mods, but "can load" does not mean "has stable interfaces". If every mod called HMCL internal classes directly, a single HMCL refactor would break all mods at once.
+
+FLF API adds a stable abstraction in front of HMCL internals:
+
+- Event bus: receive notifications at startup, UI-ready, registration, and other lifecycle points.
+- Registry: register extensions under namespaced IDs.
+- UI API: inject sidebar categories, pages, buttons, and settings sections.
+- Account API: register new account types.
+- Download API: provide download providers or provider compositions.
+- Launch API: inject environment variables and JVM arguments before launch.
+- Modpack API: register new modpack types.
+- Task API: provide cancellable background tasks.
+
+This layer does not promise that nothing will ever change. It promises that **changes are concentrated inside FLF API**, while business mods only face public interfaces.
+
+## 2. Module map
+
+| Module | Example jar | Purpose | Needed by ordinary users |
+|---|---|---|---|
+| Core | `flf-api-2.2.2.17.jar` | Events, registry, settings, dialogs, tasks, game models | Required |
+| UI API | `flf-ui-api-2.4.2.17.jar` | Sidebar, pages, buttons, settings sections, page hooks | Needed by UI mods |
+| Account API | `flf-api-account-1.0.2.17.jar` | Account type registration and bridging | Needed by third-party account mods |
+| Download API | `flf-api-download-1.0.2.17.jar` | Download sources and compositions | Needed by custom download sources |
+| Launch API | `flf-api-launch-1.2.2.17.jar` | Launch environment injection and strategies | Needed by launch-enhancement mods |
+| Modpack API | `flf-api-modpack-1.1.2.17.jar` | Custom modpack types and installation | Needed by custom modpacks |
+| Task API | Inside core | Cancellable tasks, progress, errors | Used indirectly |
+
+The modules are not fully independent: UI API, Account, Download, Launch, and Modpack all depend on core. Installing a domain module without core usually fails during startup with a missing dependency.
+
+> 📷 Suggested image: module dependency graph with core in the center, five domain modules around it, and business mods pointing at the modules they need. (image pending)
+
+## 3. Installation and verification
+
+FLF API is normally installed by FLFHMCLauncher or by a modpack; users do not need to assemble it by hand. If you are deploying manually, check in this order:
+
+1. Confirm that HMCL starts normally through FLFHMCL.
+2. Confirm that the core `flf-api-*.jar` is in the instance's FLF mod directory.
+3. Add UI, Account, Download, Launch, and Modpack modules as needed.
+4. Start HMCL, open the log, and search for `FLF API` or `flf-api`.
+
+A successful initialization looks similar to:
+
+```text
+[FLF API] FLF API ready
+[FLF API] Registry frozen
+```
+
+If the log only says "FLF API is not installed", the core jar was not loaded by Fabric. Check whether the jar is inside a directory listed by `fabric.addMods`, and check that you did not put it into the wrong `mods` directory.
+
+Verification checklist:
+
+- HMCL reaches the main window.
+- The log contains no `NoClassDefFoundError: com/hibernet/flfmod/api/...`.
+- Mods that require UI API display their pages.
+- Settings sections appear.
+- No duplicate mod ID warnings.
+
+## 4. User-visible features
+
+FLF API does not create pages by itself; it gives capabilities to mods. You may see:
+
+- new sidebar categories or pages;
+- new "FLF" or mod-specific settings sections;
+- new account types on the login page;
+- new download sources in download settings;
+- environment variable or JVM argument options in launch settings;
+- support for new modpack types on the import page.
+
+If nothing changes after installation, first check whether the mods you installed declare the corresponding module dependency. Installing the API alone does not create a UI.
+
+## 5. Version policy
+
+FLF API uses a four-part version:
+
+```text
+FLFAPI-major.FLFAPI-minor.FLFHMCL-major.HMCL-minor
+```
+
+For example, `2.2.2.17`:
+
+- `2`: FLF API major version;
+- `2`: FLF API minor version;
+- `2`: corresponding FLFHMCL major version;
+- `17`: corresponding HMCL 3.17 minor version.
+
+This policy is unchanged and will not be replaced by independent SemVer. When upgrading, keep the last two parts aligned with the current FLFHMCL/HMCL environment; the first two parts are determined by API compatibility.
+
+Typical version-mismatch symptoms:
+
+- a mod requires `flf-api >= 2.2.2.17` but the installed version is `2.1.x`;
+- HMCL has been upgraded to 3.17 but the API is still the 3.16 variant;
+- only core was updated while UI/Launch modules remained old.
+
+## 6. Update and rollback
+
+1. Back up the instance's mod directory.
+2. Update core and every installed submodule together.
+3. Start the launcher and inspect the log.
+4. If the new version breaks a mod, roll back the whole set of jars, not just one.
+5. After rollback, remove duplicate jars so the same mod ID does not appear twice.
+
+## 7. Troubleshooting
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| Startup reports missing FLF API | Core missing or outside the load path | Check the core jar and `fabric.addMods` |
+| Pages/sidebar do not appear | Core installed but UI API missing | Install the matching UI API |
+| Account type does not appear | Account API missing or version mismatch | Align all four version parts |
+| Download source list is empty | Download API not loaded | Check the submodule and dependencies |
+| Launch arguments do not apply | Launch API version mismatch | Update Launch API |
+| Log says the registry is frozen | A mod registered too late | Ask the mod author to use the correct lifecycle |
+
+## 8. Next steps
+
+- Packaging a modpack: read the modpack-author section.
+- Writing a mod: read the developer section.
+- Checking version combinations: see the FLF API compatibility matrix.
+
+> FLF API is an independent project. This page does not cover NSum Bridge, SSO, or other external business mods; they are outside FLF API documentation.

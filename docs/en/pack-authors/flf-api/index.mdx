@@ -1,0 +1,160 @@
+---
+title: FLF API Modpack Author Guide
+description: Select, pin, and ship FLF API modules correctly in a modpack, avoiding version mismatches and duplicate dependencies.
+audience: pack-authors
+package: flf-api
+version: 2.2.2.17
+toc: true
+---
+
+FLF API is an independent project, not an optional appendix to FLFHMCL. Modpack authors must manage it the way they manage Fabric Loader: the core module must be present, domain modules are installed as needed, and versions must be pinned as a set. Otherwise users see "the mod is installed but does nothing" or "startup fails with a missing dependency".
+
+This page covers module selection, dependency declarations, packaging, testing, and migration from a modpack author's perspective.
+
+> 📷 Suggested image: a modpack dependency graph with the flf-api core in the center, UI/Account/Download/Launch/Modpack around it, and business mods pointing to the modules they use. (image pending)
+
+## 1. Why explicit management is required
+
+FLF API is not something users are expected to install themselves. If a pack contains a mod that depends on FLF API, the pack must ship matching API jars and declare the dependency in `fabric.mod.json`. Otherwise:
+
+- users install only the business mod and startup reports missing `flf-api`;
+- users install an old API and UI or launch injection silently fails;
+- core and submodules do not match, producing `NoSuchMethodError`;
+- multiple packs place API jars twice, causing duplicate mod IDs.
+
+## 2. Module selection
+
+| Module | When needed | Required |
+|---|---|---|
+| Core `flf-api` | Any mod using FLF API | Yes |
+| UI API `flf-ui-api` | Sidebar, pages, settings sections | As needed |
+| Account API | Account type registration | As needed |
+| Download API | Custom download sources | As needed |
+| Launch API | Environment variable/JVM argument injection | As needed |
+| Modpack API | Custom modpack types | As needed |
+| Task API | Inside core, used by other modules | With core |
+
+Selection rule: **ship only the domain modules actually used**. Extra modules do not add features; they only widen the version-conflict surface.
+
+## 3. Version matrix
+
+FLF API uses a four-part version:
+
+```text
+FLFAPI-major.FLFAPI-minor.FLFHMCL-major.HMCL-minor
+```
+
+For example, `2.2.2.17` corresponds to FLF API 2.2, FLFHMCL 2.x, and the HMCL 3.17 line. A pack should pin a complete set:
+
+```text
+flf-api-2.2.2.17.jar
+flf-ui-api-2.4.2.17.jar
+flf-api-launch-1.2.2.17.jar
+flf-api-modpack-1.1.2.17.jar
+flf-api-account-1.0.2.17.jar
+flf-api-download-1.0.2.17.jar
+```
+
+Do not mix a 3.16 core with a 3.17 UI API. Before upgrading the HMCL major line, confirm that a matching FLF API variant exists.
+
+## 4. fabric.mod.json dependencies
+
+Business mods must declare the modules they actually use:
+
+```json
+{
+  "depends": {
+    "flf-api": ">=2.2.2.17",
+    "flf-ui-api": ">=2.4.2.17",
+    "flf-api-launch": ">=1.2.2.17"
+  }
+}
+```
+
+Do not declare UI when only core is used, and do not mark a client-only UI module as a server requirement. Declare the minimum usable version rather than a single exact patch, so pack authors can upgrade.
+
+## 5. Packaging layout
+
+Keep platform jars separate from business jars:
+
+```text
+mods/
+├─ flf-api-2.2.2.17.jar
+├─ flf-ui-api-2.4.2.17.jar
+├─ flf-api-launch-1.2.2.17.jar
+├─ my-business-mod-1.0.0.jar
+└─ ...
+```
+
+Check:
+
+- each mod ID appears exactly once;
+- no `-sources`, `-javadoc`, or `-dev` jars;
+- API classes are not shaded into business jars;
+- no test mods;
+- versions match `fabric.mod.json`.
+
+## 6. UI and language
+
+UI API lets mods register sidebar categories, pages, and settings sections. Pack authors should verify:
+
+- pages render in both Chinese and English;
+- native HMCL pages are not replaced;
+- settings have defaults, so the pack starts without user configuration;
+- removing a mod does not leave an unparseable configuration.
+
+## 7. Launch environment injection
+
+Launch API's `LauncherProvider` can inject environment variables and JVM arguments before launch. If a pack uses such a mod:
+
+- do not override native launch arguments;
+- verify injected arguments work on Windows and Linux paths;
+- never put account tokens into JVM arguments or logs;
+- test cancellation and temporary-file cleanup.
+
+## 8. Custom modpack types
+
+Modpack API lets mods register new modpack formats. For pack authors this means:
+
+- users can import or double-click your pack;
+- the install context provides target directories and progress;
+- failure must roll back and leave no half-created instance;
+- version fields must remain compatible with the four-part FLF API version.
+
+## 9. Test matrix
+
+| Scenario | Expected |
+|---|---|
+| Core only | Core-based mods work; UI mods report a missing dependency |
+| Core + UI | Pages and settings render |
+| Core older than required | Startup reports a clear version failure |
+| Submodule/core mismatch | Startup fails or features are missing, with a locatable log entry |
+| HMCL 3.17 + 3.16 API | Explicit incompatibility, no silent fallback |
+| Chinese path | Pages, downloads, and launch all work |
+| Overwrite upgrade | Old jars replaced, no duplicate mod IDs |
+| Remove business mod | Launcher still starts, no residual crash |
+
+## 10. Migration
+
+When moving a mod from direct HMCL internals:
+
+1. Find every `org.jackhuang.hmcl.*` import.
+2. Replace it with stable FLF API interfaces.
+3. Replace direct UI mutation with events/registries.
+4. Declare module dependencies in `fabric.mod.json`.
+5. Start-test each target HMCL version from 3.14 through 3.17.
+
+## 11. Troubleshooting
+
+| Symptom | Cause | Action |
+|---|---|---|
+| Missing flf-api | Core not packaged | Add the core jar |
+| Blank page | UI API missing | Add UI API |
+| Version not satisfied | Four-part versions do not match | Upgrade as a set |
+| Duplicate mod ID | Same jar in two locations | Remove duplicates |
+| Launch arguments ignored | Launch API not installed | Add Launch API |
+| Modpack import fails | Modpack API version mismatch | Align versions |
+
+> 📷 Suggested image: FLF API core and submodules arranged as a matched set in a modpack directory. (image pending)
+
+> This page covers FLF API only. NSum Bridge, SSO, and other business mods have their own projects and documentation and are outside this guide.

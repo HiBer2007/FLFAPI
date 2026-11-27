@@ -1,0 +1,228 @@
+---
+title: FLF API 开发者文档
+description: FLF API 的设计、生命周期、事件总线、注册表、任务、游戏模型与 UI/账户/下载/启动/整合包接口。
+audience: developers
+package: flf-api
+version: 2.2.2.17
+toc: true
+---
+
+FLF API 的目标是让运行在 HMCL 上的 Fabric mod 不直接依赖 HMCL 内部类。它提供事件、注册表和领域接口，把 HMCL 的版本差异收拢到适配层。本文按“先生命周期、再核心设施、再领域接口”的顺序展开。
+
+> 📷 配图建议：一张 FLF API 模块图，core 在中心，UI/Account/Download/Launch/Modpack 在两侧，Mixin 适配层连接 HMCL。（待补图）
+
+## 一、设计目标
+
+- **稳定抽象**：业务代码只 import `com.hibernet.flfmod.api.*` 与各领域 API。
+- **隔离版本差异**：HMCL 3.14–3.17 的差异由 API 的 Mixin/适配器处理。
+- **显式注册**：所有扩展通过注册表登记，生命周期明确。
+- **可取消**：下载、安装、启动等长任务必须响应取消。
+- **不隐藏全部能力**：确实需要 HMCL 内部能力时，通过受控适配层暴露，而不是禁止。
+
+非目标：不替代 HMCL，不提供完整的游戏启动逻辑，不承诺所有内部类都稳定。
+
+## 二、架构
+
+```text
+业务 mod
+  ├─ flf-api（事件、注册表、任务、游戏模型）
+  ├─ flf-ui-api（页面/设置）
+  ├─ flf-api-account
+  ├─ flf-api-download
+  ├─ flf-api-launch
+  └─ flf-api-modpack
+        ↓
+  Mixin/Adapter（HMCL 3.14–3.17）
+        ↓
+       HMCL
+```
+
+核心模块负责注册表、事件和生命周期；领域模块只依赖核心，不互相依赖。UI API 依赖核心，但不要求 Account/Download。
+
+## 三、生命周期与注册
+
+启动顺序大致为：
+
+1. Fabric 加载 FLF API 与业务 mod；
+2. `FLFApiModInitializer.onInitialize` 初始化核心；
+3. 业务 mod 的 `onInitialize` 注册事件、注册表项；
+4. HMCL 主窗口就绪，触发 `UI_READY`；
+5. 注册表冻结；
+6. 运行期只读。
+
+注册表冻结后调用 `register` 会失败或抛异常。所有 UI、账户、下载源、启动策略、整合包类型都必须在冻结前注册。需要根据 HMCL 状态动态变化的内容，用事件/数据提供者，而不是在 UI_READY 后注册新条目。
+
+> 📷 配图建议：生命周期时序图，标注 onInitialize、UI_READY、registry freeze 和业务注册窗口。（待补图）
+
+## 四、事件总线
+
+事件类型实现 `FLFEvent`，通过 `FLFEvents` 订阅。事件阶段决定执行顺序；可取消事件在监听器中返回取消结果。监听器异常必须被隔离，不能中断其他监听器。
+
+```java
+FLFEvents.register(SomeEvent.class, event -> {
+    // 只做轻量工作
+});
+```
+
+规则：
+
+- 事件回调在调用线程执行，不自动切到 JavaFX 线程；
+- UI 操作必须切回 FX 线程；
+- 耗时工作提交到 `FLFTasks`；
+- 不要假设监听器顺序，除非使用明确的阶段/优先级；
+- 取消后不要继续产生副作用。
+
+## 五、注册表
+
+注册表使用命名空间 ID：
+
+```java
+Registry<MyExtension> registry = Registries.track(
+    Registry.create(RegistryKey.of("mymod:extensions", MyExtension.class)));
+registry.register(Identifier.of("mymod", "main"), value);
+```
+
+- 命名空间必须与 mod id 一致；
+- 同一 ID 重复注册视为错误；
+- 注册表冻结后不可写；
+- 查询用 `Optional`/空值处理，不要假定存在。
+
+## 六、Task API
+
+`FLFTasks` 提供可取消任务与取消检查：
+
+```java
+Task<?> task = createTask(); // HMCL 或业务侧已有的 Task
+TaskHandle handle = FLFTasks.submit(task, "安装示例");
+// 需要时：handle.cancel();
+// 等待结果：handle.completion().join();
+```
+
+取消时：
+
+- `FLFTasks.isCancelled(task)` 返回 true；
+- `FLFTasks.checkCancelled(task)` 抛出取消异常；
+- `FLFTasks.cancellation(task)` 返回可监听的取消信号；
+- 任务必须释放文件句柄、删除临时文件。
+
+## 七、游戏模型
+
+`FLFGames` 提供稳定的实例/仓库/安装器包装：
+
+- `FLFGameInstance`：实例目录、版本、加载器；
+- `FLFGameRepository`：实例查询；
+- `FLFGameInstaller`：安装/更新；
+- `FLFGameInstallSpec`：安装参数。
+
+业务 mod 不应直接持有 `org.jackhuang.hmcl.game.GameInstance`。需要扩展信息时，使用 API 暴露的属性或事件。
+
+## 八、账户 API
+
+`AccountType` 描述一种账户；`AccountTypes.register` 注册工厂与存储。桥接层负责把自定义账户转换为 HMCL 可识别的账户。
+
+要求：
+
+- 不把密码/令牌写日志；
+- 账户存储使用 API 提供的目录；
+- 登出/刷新必须可重入；
+- 网络失败要给出明确状态，不静默吞掉。
+
+## 九、下载 API
+
+`DownloadProviderFactory` 创建下载源，`CompositeDownloadProvider` 组合多个源。顺序即优先级，失败时回退到下一个源。
+
+```java
+DownloadSources.register(new MyProviderFactory());
+```
+
+不要在 provider 中阻塞 UI 线程；下载任务应支持 Range/断点与取消。
+
+## 十、启动 API
+
+`LauncherProvider` 在启动前接收 `LaunchContext`，可修改 `LaunchEnvironment`：
+
+```java
+public final class MyLaunchProvider implements LauncherProvider {
+    @Override public String name() { return "mymod"; }
+
+    @Override public boolean handles(LaunchContext context) { return false; }
+
+    @Override public Object launch(LaunchContext context) throws Exception {
+        return context.launcher().launch();
+    }
+
+    @Override public void inject(LaunchEnvironment env) {
+        env.env("MY_FLAG", "1");
+        env.jvm("-Dmy.option=true");
+    }
+}
+```
+
+- 只追加，不覆盖原生参数；
+- 不注入敏感信息；
+- 启动取消时必须停止后续注入；
+- 通过 `handles` 判断是否适用于当前实例。
+
+## 十一、整合包 API
+
+`FLFModpack` 描述一种包；`FLFModpackProvider` 负责导入/安装；`FLFModpackArchive` 读取归档；`FLFModpackInstallContext` 提供目标目录和进度。
+
+安装失败必须回滚；不要留下半安装实例。Manifest 的版本字段要与 FLF API 四段版本兼容。
+
+## 十二、UI API
+
+`FLFHMCLUIApi` 提供分类、页面、按钮、设置分组、页面钩子：
+
+- `FLFPage`：页面内容；
+- `FLFComponents`：复用组件；
+- `UiExecutor`：切到 FX 线程；
+- `UiLocations`：标准插入位置；
+- `UiDataProvider`：动态数据。
+
+```java
+FLFHMCLUIApi.instance().registerPage("mymod:settings", MyPage::new);
+FLFHMCLUIApi.instance().registerPageButton(
+    "mymod", "settings", "设置", "mymod:settings");
+```
+
+UI 注册必须在冻结前完成；运行期更新用数据提供者/事件。
+
+## 十三、适配与版本
+
+Mixin 只用于把 HMCL 内部事件/字段接到 API，不用于业务逻辑。每个 HMCL 大版本有独立适配；`fabric.mod.json` 声明 API 依赖，不直接声明 HMCL 内部类。
+
+## 十四、线程规则
+
+- JavaFX UI 只能在 FX 线程更新；
+- 注册表读取线程安全，写入只在初始化阶段；
+- 事件回调不自动异步；
+- 后台任务通过 Task API；
+- 退出时停止线程池、关闭文件句柄。
+
+## 十五、示例与测试
+
+最小示例：
+
+```java
+public final class ExampleMod implements ModInitializer {
+    @Override
+    public void onInitialize() {
+        FLFEvents.register(ExampleEvent.class, event -> { });
+    }
+}
+```
+
+测试：编译、testbed 启动、缺依赖、版本错配、注册表冻结、UI 页面、取消任务、HMCL 3.14–3.17。
+
+## 十六、版本与陷阱
+
+版本保持 `FLFAPI主.FLFAPI次.FLFHMCL大.HMCL次级`。常见错误：
+
+- 在 UI_READY 之后注册；
+- 业务类放进 mixin 包；
+- 在后台线程更新 UI；
+- 忽略取消；
+- 直接 import HMCL 内部类；
+- 重复注册同一 ID。
+
+> FLF API 是独立项目；NSum Bridge、SSO 等业务模组不在本文范围。

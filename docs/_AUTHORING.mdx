@@ -1,0 +1,57 @@
+# FLF API 文档写作规范
+
+## 范围
+
+FLF API 是独立项目和独立仓库，覆盖：
+
+- `flf-api` 核心：事件、注册表、settings、dialogs、task、game
+- `flf-ui-api`
+- `flf-api-account`
+- `flf-api-download`
+- `flf-api-launch`
+- `flf-api-modpack`
+
+不写 NSum Bridge、SSO 等业务模组。
+
+## 版本
+
+版本号策略保持原样：
+
+```text
+FLFAPI主.FLFAPI次.FLFHMCL大.HMCL次级
+```
+
+不得改成独立 SemVer，不得从 3.0.0 重新开始。
+
+## 目录
+
+```text
+docs/
+  zh/{users,pack-authors,developers}/flf-api/
+  en/{users,pack-authors,developers}/flf-api/
+  public/{zh,en}/
+  _assets/
+```
+
+中英文镜像必须一一对应。
+
+## 页面要求
+
+- 中文 1500–4000 字，英文完整对应。
+- 每页包含：本页目标、前置条件、代码/步骤、验证、常见问题。
+- 至少 2 处图或截图占位：
+
+```text
+> 📷 配图建议：<画面说明>（待补图）
+```
+
+- API 示例必须与源码一致；不能写未实现的接口。
+- 不把 NSum/SSO 当示例。
+- 明确 HMCL 内部类型与 FLF 稳定接口的边界。
+
+## Nextra
+
+- frontmatter：`title`、`description`、`audience`、`package`、`version`、`toc`。
+- 每个目录 `_meta.js`。
+- 图片放 `docs/public/{zh,en}/...`，图表源放 `docs/_assets/diagrams/`。
+- 代码块标注语言；API 名称保持英文原样。

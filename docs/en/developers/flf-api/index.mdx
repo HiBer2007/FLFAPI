@@ -1,0 +1,228 @@
+---
+title: FLF API Developer Documentation
+description: FLF API design, lifecycle, event bus, registry, tasks, game models, and UI/account/download/launch/modpack interfaces.
+audience: developers
+package: flf-api
+version: 2.2.2.17
+toc: true
+---
+
+FLF API exists so Fabric mods running inside HMCL do not depend directly on HMCL internals. It provides events, registries, and domain interfaces, while version differences are absorbed by adapters. This page proceeds from lifecycle to core facilities to domain APIs.
+
+> 📷 Suggested image: an FLF API module diagram with core in the center, UI/Account/Download/Launch/Modpack on the sides, and a Mixin adapter layer connecting to HMCL. (image pending)
+
+## 1. Design goals
+
+- **Stable abstraction**: business code imports only `com.hibernet.flfmod.api.*` and domain APIs.
+- **Isolate version differences**: HMCL 3.14–3.17 differences are handled by API Mixins/adapters.
+- **Explicit registration**: every extension is registered through a registry with a clear lifecycle.
+- **Cancellable**: long-running downloads, installs, and launches must respond to cancellation.
+- **Do not hide every capability**: when internal HMCL access is genuinely required, expose it through a controlled adapter rather than forbidding it.
+
+Non-goals: replacing HMCL, implementing the full game launch flow, or promising that every internal class is stable.
+
+## 2. Architecture
+
+```text
+business mod
+  ├─ flf-api (events, registry, tasks, game models)
+  ├─ flf-ui-api (pages/settings)
+  ├─ flf-api-account
+  ├─ flf-api-download
+  ├─ flf-api-launch
+  └─ flf-api-modpack
+        ↓
+  Mixin/Adapter (HMCL 3.14–3.17)
+        ↓
+       HMCL
+```
+
+Core owns the registry, events, and lifecycle. Domain modules depend only on core, not on each other. UI API depends on core but does not require Account or Download.
+
+## 3. Lifecycle and registration
+
+The startup order is approximately:
+
+1. Fabric loads FLF API and business mods.
+2. `FLFApiModInitializer.onInitialize` initializes core.
+3. Business mods register events and registry entries in `onInitialize`.
+4. The HMCL main window becomes ready and `UI_READY` fires.
+5. The registry freezes.
+6. Runtime reads only.
+
+Calling `register` after the freeze fails or throws. All UI, account, download, launch, and modpack registrations must happen before the freeze. Content that changes with HMCL state should use events/data providers, not late registration.
+
+> 📷 Suggested image: lifecycle sequence diagram marking onInitialize, UI_READY, registry freeze, and the business registration window. (image pending)
+
+## 4. Event bus
+
+Event types implement `FLFEvent` and are subscribed through `FLFEvents`. Event phases determine order; cancellable events return a cancellation result from listeners. Listener exceptions must be isolated and must not break other listeners.
+
+```java
+FLFEvents.register(SomeEvent.class, event -> {
+    // lightweight work only
+});
+```
+
+Rules:
+
+- callbacks run on the calling thread and do not switch to JavaFX automatically;
+- UI work must switch back to the FX thread;
+- long work belongs in `FLFTasks`;
+- do not assume listener order unless an explicit phase/priority is used;
+- after cancellation, produce no further side effects.
+
+## 5. Registry
+
+Registries use namespaced IDs:
+
+```java
+Registry<MyExtension> registry = Registries.track(
+    Registry.create(RegistryKey.of("mymod:extensions", MyExtension.class)));
+registry.register(Identifier.of("mymod", "main"), value);
+```
+
+- the namespace must match the mod ID;
+- duplicate IDs are errors;
+- registries are immutable after freezing;
+- queries must handle absence with `Optional` or null checks.
+
+## 6. Task API
+
+`FLFTasks` provides cancellable tasks and cancellation checks:
+
+```java
+Task<?> task = createTask(); // an HMCL or business Task
+TaskHandle handle = FLFTasks.submit(task, "Example install");
+// handle.cancel() when needed
+// handle.completion().join() to wait
+```
+
+On cancellation:
+
+- `FLFTasks.isCancelled(task)` returns true;
+- `FLFTasks.checkCancelled(task)` throws a cancellation exception;
+- `FLFTasks.cancellation(task)` exposes a listenable signal;
+- tasks must release file handles and delete temporary files.
+
+## 7. Game models
+
+`FLFGames` provides stable wrappers around instances, repositories, and installers:
+
+- `FLFGameInstance`: instance directory, version, loader;
+- `FLFGameRepository`: instance lookup;
+- `FLFGameInstaller`: install/update;
+- `FLFGameInstallSpec`: install parameters.
+
+Business mods should not hold `org.jackhuang.hmcl.game.GameInstance` directly. Use API properties or events for additional information.
+
+## 8. Account API
+
+`AccountType` describes an account type; `AccountTypes.register` registers factories and storage. The bridge layer converts custom accounts into accounts HMCL can recognize.
+
+Requirements:
+
+- never log passwords or tokens;
+- store account data under the API-provided directory;
+- logout/refresh must be reentrant;
+- network failures must produce a clear state, not a silent swallow.
+
+## 9. Download API
+
+`DownloadProviderFactory` creates a provider; `CompositeDownloadProvider` combines providers. Order is priority; failures fall back to the next provider.
+
+```java
+DownloadSources.register(new MyProviderFactory());
+```
+
+Do not block the UI thread inside a provider. Downloads should support Range/resume and cancellation.
+
+## 10. Launch API
+
+`LauncherProvider` receives `LaunchContext` before launch and can modify `LaunchEnvironment`:
+
+```java
+public final class MyLaunchProvider implements LauncherProvider {
+    @Override public String name() { return "mymod"; }
+
+    @Override public boolean handles(LaunchContext context) { return false; }
+
+    @Override public Object launch(LaunchContext context) throws Exception {
+        return context.launcher().launch();
+    }
+
+    @Override public void inject(LaunchEnvironment env) {
+        env.env("MY_FLAG", "1");
+        env.jvm("-Dmy.option=true");
+    }
+}
+```
+
+- append only; never override native arguments;
+- do not inject secrets;
+- stop injection when launch is cancelled;
+- use `handles` to decide whether the provider applies.
+
+## 11. Modpack API
+
+`FLFModpack` describes a pack type; `FLFModpackProvider` imports/installs it; `FLFModpackArchive` reads archives; `FLFModpackInstallContext` supplies target directories and progress.
+
+Installation failure must roll back and must not leave a half-installed instance. Manifest version fields must remain compatible with the four-part FLF API version.
+
+## 12. UI API
+
+`FLFHMCLUIApi` provides categories, pages, buttons, settings sections, and page hooks:
+
+- `FLFPage`: page content;
+- `FLFComponents`: reusable components;
+- `UiExecutor`: switch to the FX thread;
+- `UiLocations`: standard insertion points;
+- `UiDataProvider`: dynamic data.
+
+```java
+FLFHMCLUIApi.instance().registerPage("mymod:settings", MyPage::new);
+FLFHMCLUIApi.instance().registerPageButton(
+    "mymod", "settings", "Settings", "mymod:settings");
+```
+
+UI registration must finish before the freeze; runtime updates use data providers or events.
+
+## 13. Adapters and versions
+
+Mixins only connect HMCL internal events/fields to the API; they do not carry business logic. Each HMCL major line has its own adapter. `fabric.mod.json` declares the API dependency, not HMCL internal classes.
+
+## 14. Threading rules
+
+- JavaFX UI may only be updated on the FX thread;
+- registry reads are thread-safe, writes happen only during initialization;
+- event callbacks are not asynchronous by default;
+- background work uses Task API;
+- shut down thread pools and close file handles on exit.
+
+## 15. Examples and testing
+
+Minimal example:
+
+```java
+public final class ExampleMod implements ModInitializer {
+    @Override
+    public void onInitialize() {
+        FLFEvents.register(ExampleEvent.class, event -> { });
+    }
+}
+```
+
+Test compilation, testbed startup, missing dependencies, version mismatch, registry freeze, UI pages, task cancellation, and HMCL 3.14–3.17.
+
+## 16. Versioning and pitfalls
+
+Versions keep the form `FLFAPI-major.FLFAPI-minor.FLFHMCL-major.HMCL-minor`. Common mistakes:
+
+- registering after UI_READY;
+- putting business classes in a mixin package;
+- updating UI from a background thread;
+- ignoring cancellation;
+- importing HMCL internal classes directly;
+- registering the same ID twice.
+
+> FLF API is an independent project; NSum Bridge, SSO, and other business mods are outside this page.
