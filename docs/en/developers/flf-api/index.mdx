@@ -226,3 +226,726 @@ Versions keep the form `FLFAPI-major.FLFAPI-minor.FLFHMCL-major.HMCL-minor`. Com
 - registering the same ID twice.
 
 > FLF API is an independent project; NSum Bridge, SSO, and other business mods are outside this page.
+
+## 17. Architecture: modules, dependencies, registry ownership
+
+Sections 1-16 give an overview by topic; from here on the page is a precise reference. Wherever an earlier illustrative snippet differs, the signatures and semantics below are authoritative. Earlier text is left untouched so existing links and references keep working.
+
+```mermaid
+graph TD
+    MOD["business mod"] --> UI["flf-ui-api"]
+    MOD --> ACC["flf-api-account"]
+    MOD --> DLP["flf-api-download"]
+    MOD --> LCH["flf-api-launch"]
+    MOD --> MPK["flf-api-modpack"]
+    UI --> CORE["flf-api core"]
+    ACC --> CORE
+    DLP --> CORE
+    LCH --> CORE
+    MPK --> CORE
+    CORE --> ADAPTER["Mixin adapter layer"]
+    ADAPTER --> HMCL["HMCL 3.14 to 3.17"]
+```
+
+Module list (the jar name, the mod id, and the registry namespace are the same value in the sources):
+
+| jar | Contents | Direct dependency |
+| --- | --- | --- |
+| `flf-api` | events, registries, tasks, game models, dialogs, startup settings | `fabricloader` |
+| `flf-ui-api` | sidebar, pages, settings sections, slot injection, data providers, executors | `flf-api` |
+| `flf-api-account` | account type interface and account table bridge | `flf-api` |
+| `flf-api-download` | download source registry and candidate composition | `flf-api` |
+| `flf-api-launch` | launch injection and launch takeover | `flf-api` |
+| `flf-api-modpack` | modpack type registry and installation | `flf-api` |
+
+There is only one dependency direction: domain jars depend on core, core depends on no domain jar, and domain jars never reference each other. A business mod depends only on the jars it really uses; a mod that only adds a page depends on `flf-ui-api` alone.
+
+The five domain registries live in specific jars: `flf:account_types`, `flf:modpack_providers`, `flf:launch_strategies`, `flf:download_providers`, and `flf:ui_categories`. With only the core jar installed the registry count is 0; with all six jars it is 5. The startup log line that reports the frozen registry count refers to exactly these five. When a domain jar is absent, do not wait for its registry to appear.
+
+> 📷 Suggested image: a module and registry distribution diagram, annotating each domain jar with the registry id it owns and the dependency arrow direction. (image pending)
+
+## 18. Lifecycle: from the Fabric entrypoint to the registry freeze
+
+```mermaid
+sequenceDiagram
+    participant F as Fabric Loader
+    participant A as flf-api
+    participant M as business mod
+    participant U as flf-ui-api
+    participant H as HMCL
+    F->>A: run FLFApiModInitializer.onInitialize
+    A->>A: HmclEventBridge.install for download events
+    F->>M: run the business ModInitializer.onInitialize
+    M->>M: register listeners and registry entries
+    F->>A: reflectively call FLFApi.onModsInitialized
+    A->>A: Registries.freezeAll then broadcast REGISTRIES_FROZEN
+    H->>A: RootPage construction completes, notified by Mixin
+    A->>A: FLFApi.onUiReady broadcasts UI_READY
+    U->>H: attach sidebar, pages and settings sections
+    A->>A: explicit FLFApi.onShutdown broadcasts SHUTDOWN before exit
+```
+
+Stages and what they allow:
+
+| Stage | Timing | Registration | Broadcasts |
+| --- | --- | --- | --- |
+| Bootstrap | agent `premain` | platform built-ins | no |
+| Mod init | each mod's `onInitialize`, FX thread | yes | yes |
+| Freeze | after every entrypoint returns, `Registries.freezeAll` | no, throws | yes |
+| UI ready | `RootPage` construction completes | no | yes |
+| Running | while the user works | no | yes |
+| Shutdown | before the launcher ends | no | yes |
+
+The three broadcast points are fixed: `REGISTRIES_FROZEN` comes from `FLFApi.onModsInitialized()` (called reflectively by the agent), `UI_READY` from `MixinRootPage` at the return of the `RootPage` constructor, and `SHUTDOWN` from `FLFApi.onShutdown()`. The freeze must happen before UI ready, otherwise the launcher can already open a page while the registries are still accepting entries, which is the half-applied state the freeze exists to prevent.
+
+The registration window is a single stretch: from the first mod entrypoint until every entrypoint returns. All UI, account, download, launch, and modpack registrations belong inside it. Content that follows HMCL state uses events or data providers instead of late registration after `UI_READY`.
+
+## 19. Events: types, phases, cancellation, async
+
+### 19.1 Event objects
+
+An event is not a string topic but a typed object: the listener is a functional interface, the event is a `static final` field, and dispatch is a single array walk.
+
+| Member | Signature | Meaning |
+| --- | --- | --- |
+| `register` | `void register(T listener)` | register with default priority |
+| `register` | `EventHandle register(T listener, int priority)` | lower value runs first |
+| `register` | `EventHandle register(T listener, EventPhase phase)` | phase overload, same as previous |
+| `invoker` | `T invoker()` | aggregate listener, cache and reuse |
+| `hasListeners` | `boolean hasListeners()` | whether anything is registered |
+
+Create custom events through the `FLFEvents` factory. Low-frequency events use a dynamic proxy; high-frequency events take a caller-supplied aggregate function, so dispatch performs no reflection:
+
+```java
+public interface MyEvents {
+    FLFEvent<Opening> OPENING = FLFEvents.create(Opening.class);
+    FLFEvent<Progress> PROGRESS = FLFEvents.create(Progress.class, Progress::aggregate);
+
+    @FunctionalInterface
+    interface Opening {
+        EventResult onOpening(String instanceId);
+    }
+
+    @FunctionalInterface
+    interface Progress {
+        void onProgress(int percent);
+
+        static Progress aggregate(Progress[] listeners) {
+            return percent -> {
+                for (Progress listener : listeners) {
+                    listener.onProgress(percent);
+                }
+            };
+        }
+    }
+}
+
+EventHandle handle = MyEvents.OPENING.register(id -> EventResult.PASS, EventPhase.EARLY);
+handle.unregister();
+```
+
+### 19.2 Phases and ordering
+
+| Phase | Priority | Purpose |
+| --- | --- | --- |
+| `EventPhase.EARLY` | 0 | adjust arguments, veto early |
+| `EventPhase.DEFAULT` | 1000 | normal handling |
+| `EventPhase.LATE` | 2000 | observe the outcome, write logs |
+
+Listeners are sorted by priority with a stable sort, so equal priorities keep registration order. Treat that as an implementation detail: business code should express order through phases, never through the relative order of two listeners in the same phase. Registration and unregistration both invalidate and rebuild the cached aggregate listener, so runtime registration is safe, but do not expect it to affect a dispatch that is already in flight.
+
+### 19.3 Cancellation semantics
+
+| Result | Meaning | Effect on the caller |
+| --- | --- | --- |
+| `PASS` | no opinion | continue with later listeners |
+| `ALLOW` | explicit allow | remember the allow, keep going |
+| `DENY` | explicit deny | stop later listeners and cancel the operation |
+
+Only events whose listener method returns `EventResult` can be cancelled; events returning `void` have no cancellation concept, and an exception thrown from a listener is caught and logged instead of aborting the dispatch, so use a cancellable event when you need to veto. A `DENY` short-circuits immediately, so later listeners never run; without a `DENY`, an `ALLOW` is returned if one was seen and `PASS` otherwise. Instance rename, instance removal, and list refresh write `DENY` back into "the operation failed", so a listener must not keep producing side effects after denying, for example deleting only half of the files.
+
+### 19.4 Async rules
+
+- callbacks run synchronously on the triggering thread; nothing switches to the JavaFX thread and nothing is queued to a background thread automatically;
+- listeners must not block: download speed sampling is a high-frequency event, so only accumulate or discard samples;
+- to update the UI, call `Platform.runLater` yourself or register the action as a `UiExecutor`;
+- long work belongs to `FLFTasks`, never inline in a listener;
+- an exception thrown by one listener is isolated and logged with the event type and listener class, and it does not break other listeners, but do not rely on that to swallow errors;
+- keep listener lifetimes predictable: save the `EventHandle` you get from registration and `unregister` it during shutdown.
+
+### 19.5 Event list
+
+| Event | Listener interface | Timing | Cancellable |
+| --- | --- | --- | --- |
+| `LifecycleEvents.REGISTRIES_FROZEN` | `Runnable` | after the registries freeze | no |
+| `LifecycleEvents.UI_READY` | `Runnable` | main window constructed | no |
+| `LifecycleEvents.SHUTDOWN` | `Runnable` | before exit, requires an explicit `FLFApi.onShutdown()` | no |
+| `InstanceEvents.RENAMED` | `Rename` | before renaming an instance | yes |
+| `InstanceEvents.REMOVED` | `Remove` | before removing an instance | yes |
+| `InstanceEvents.LOADED` | `Loaded` | one instance finished loading | no |
+| `InstanceEvents.REFRESHING` | `Refreshing` | before the instance list refreshes | yes |
+| `InstanceEvents.REFRESHED` | `Refreshed` | after the instance list refreshed | no |
+| `GameEvents.JVM_LAUNCH_FAILED` | `JvmFailed` | JVM start failed | no |
+| `GameEvents.PROCESS_EXITED_ABNORMALLY` | `AbnormalExit` | process exited abnormally | no |
+| `GameEvents.PROCESS_STOPPED` | `Stopped` | process stopped | no |
+| `DownloadEvents.SPEED` | `Speed` | download speed sample | no |
+| `UiEvents.PAGE_CREATED` | `PageCreated` | page instance created, once per instance | no |
+| `UiEvents.PAGE_NAVIGATED` | `PageNavigated` | navigation to a page | no |
+
+## 20. Registry API: create, RegistryKey, track, register
+
+A registry is writable during initialization and read-only after the freeze. Creating, tracking, and writing are three steps that must all happen:
+
+```java
+import com.hibernet.flfmod.api.registry.Identifier;
+import com.hibernet.flfmod.api.registry.Registries;
+import com.hibernet.flfmod.api.registry.Registry;
+import com.hibernet.flfmod.api.registry.RegistryKey;
+
+public final class MyExtensions {
+    private static final Registry<MyExtension> REGISTRY = Registries.track(
+            Registry.create(RegistryKey.of("mymod:extensions", MyExtension.class)));
+
+    private MyExtensions() {
+    }
+
+    public static MyExtension register(Identifier id, MyExtension extension) {
+        return REGISTRY.register(id, extension);
+    }
+
+    public static Optional<MyExtension> get(Identifier id) {
+        return REGISTRY.get(id);
+    }
+}
+
+// during mod initialization
+MyExtensions.register(Identifier.of("mymod", "main"), new MainExtension());
+```
+
+| Method | Behavior |
+| --- | --- |
+| `Registry.create(RegistryKey)` | create a registry, not yet part of the global freeze |
+| `Registries.track(Registry)` | include it in the global freeze and return the same instance |
+| `register(Identifier, T)` | write; throws `IllegalStateException` after the freeze and `IllegalArgumentException` on duplicate ids |
+| `tryRegister(Identifier, T)` | same, but returns `false` instead of throwing |
+| `get(Identifier)` | returns an `Optional`, empty when missing |
+| `getOrThrow(Identifier)` | throws `IllegalArgumentException` when missing |
+| `entries()` / `size()` / `isFrozen()` | immutable snapshot, entry count, frozen state |
+| `freeze()` | freeze; `Registries.freezeAll()` calls it for every tracked registry |
+
+The failure messages follow the same shapes as the sources: a frozen registry reports that registry `mymod:extensions` is frozen and cannot accept `mymod:main`, asking the caller to register inside the mod's `onInitialize`; a duplicate reports that registry `mymod:extensions` already contains id `mymod:main`; a namespace mismatch reports that the registration id must use the current mod's namespace. Runtime log lines are localized by the launcher language, while ids and class names stay literal, so search logs by the id strings.
+
+The namespace rule is "the namespace must equal the calling mod id", and the current mod id comes from the `ModIds` context that the agent pushes while running each entrypoint.
+
+`Identifier` allows only lowercase letters, digits, underscores, dots, and hyphens in both the namespace and the path. `Identifier.parse` defaults the namespace to `flf` when the string has no colon, so `flf:xxx` and `xxx` parse identically, but the explicit form is easier to search for.
+
+Domain registries provide convenience wrappers over the same `Registry`: `AccountTypes.register`, `ModpackTypes.register`, `LaunchStrategies.register`, and `DownloadSources.register`; UI categories go through `FLFHMCLUIApi.registerCategory`, whose namespace is the current mod. Apart from account types, which carry their namespace in `id()`, these wrappers fill in the current mod namespace, so business code usually never assembles an id by hand.
+
+## 21. Task API: submit, TaskHandle, cancellation
+
+`FLFTasks` is the single entry point to the HMCL task system; the progress pane, the global serial queue, background restore, and the task list all come from it:
+
+```java
+// must be called on the JavaFX Application Thread
+TaskHandle handle = FLFTasks.submit(
+        Task.runAsync("Example install", () -> installSomething()),
+        "Example install");
+
+handle.completion().whenComplete((success, error) -> {
+    if (Boolean.TRUE.equals(success)) {
+        FLFDialogs.info("Install", "Finished");
+    } else if (error != null) {
+        FLFDialogs.error("Install", String.valueOf(error.getMessage()));
+    }
+});
+
+// when the user presses cancel
+handle.cancel();
+```
+
+| Method | Meaning |
+| --- | --- |
+| `submit(Task, String)` | submit and return a handle; a `null` title uses `task.getName()` |
+| `submit(Task, String, TaskListener)` | the extra listener is installed before start and coexists with the progress pane listener |
+| `runBlocking(Task, long, TimeUnit)` | run synchronously, throws `TimeoutException` on timeout and `IllegalStateException` on failure |
+| `isCancelled` / `checkCancelled` / `cancellation` | query, throw-when-cancelled, cancellable signal |
+| `tasks()` / `status()` / `statusProperty()` | task list and aggregate status, FX thread only |
+| `openTaskList()` | open the task list page |
+| `isFxThread()` | thread check |
+
+`TaskHandle` splits into two groups: only `completion()` may be used from any thread; `cancel`, `restore`, `title`, `isQueued`, `isRunningInBackground`, `hasPendingAction`, `pendingAction`, the three property accessors, and `runOrDeferCompletionAction` all touch JavaFX controls and belong on the FX thread. `pane()` exposes the underlying dialog and is only for cases the above cannot cover.
+
+The version branch lives inside `FLFTasks`: on 3.17 it creates a `TaskExecutorDialogPane` and starts the global `TaskManager`; on 3.14-3.16 it reflectively calls `Controllers.taskDialog`. Business code does not branch on versions, but should know that 3.14-3.16 has no task list, so `tasks()` and the status indicator have no real meaning there.
+
+Cancellation is "check between stages, then clean up": call `FLFTasks.checkCancelled(task)` between installer stages, delete temporary directories and close file handles when cancellation surfaces, then rethrow. Do not wrap `CancellationException` into an "install failed" dialog: cancellation is a normal user action.
+
+## 22. Game models: stable views and the installer
+
+| Class | Method | Meaning |
+| --- | --- | --- |
+| `FLFGames` | `wrap(GameRepository)` | wrap an HMCL repository into a stable view |
+| `FLFGames` | `wrap(GameInstance)` | wrap an HMCL instance into a stable view |
+| `FLFGames` | `installer()` | the installer singleton |
+| `FLFGameInstance` | `id()` / `root()` / `gameVersion()` / `repository()` | read-only instance facts |
+| `FLFGameRepository` | `instanceRoot(id)` / `hasInstance(id)` / `instance(id)` | lookups; `instance` returns `null` when unavailable |
+| `FLFGameInstaller` | `ensure(repository, id, spec)` | install or switch game version and loader |
+| `FLFGameInstaller` | `normalizeLoader(loader)` | normalize an alias into an HMCL component id |
+| `FLFGameInstallSpec` | `gameVersion()` / `loader()` / `loaderVersion()` | the install triple |
+
+```java
+FLFGameRepository repository = FLFGames.wrap(hmclRepository);
+boolean done = FLFGames.installer().ensure(repository, "1.20.1-fabric",
+        new FLFGameInstallSpec("1.20.1", "fabric-loader", "0.16.10"));
+```
+
+`ensure` first checks whether the instance directory already holds a version JSON of that name, moves the whole directory to a sibling backup, and then builds the version through HMCL's dependency manager. On success the backup is deleted; on failure the partial directory is deleted and the backup is moved back, so a failed install never leaves a half-written instance behind. Loader aliases cover fabric, quilt, forge, neoforge, optifine, and liteloader; an unknown alias throws `IOException`.
+
+Business mods should not hold `org.jackhuang.hmcl.game.GameInstance`: that type exists only from 3.17, while 3.15 and 3.16 use `Version`. Read instance facts from event records or `FLFGameInstance`. For HMCL-private state, use UI location ids or events instead of reflecting into fields.
+
+## 23. Account API: registration, storage, lookup
+
+An account type needs four methods, and once registered HMCL accepts it everywhere: the create-account dialog, the `accounts.json` round trip, and the factory lookup at startup:
+
+```java
+public final class MyAccountType implements AccountType<MyAccount> {
+    @Override
+    public Identifier id() {
+        return Identifier.of("mymod", "custom");
+    }
+
+    @Override
+    public String displayName() {
+        return "My Account";
+    }
+
+    @Override
+    public AccountFactory<MyAccount> factory() {
+        return MyAccountFactory.INSTANCE;
+    }
+
+    @Override
+    public Class<MyAccount> accountClass() {
+        return MyAccount.class;
+    }
+}
+
+// onInitialize
+AccountTypes.register(new MyAccountType());
+```
+
+The storage format belongs to HMCL; the `type` field is exactly the registered `id().toString()`:
+
+```json
+{
+  "type": "mymod:custom",
+  "accountID": "account-00000000-0000-0000-0000-000000000000",
+  "profileName": "player"
+}
+```
+
+The bridge does four things: it replaces `Accounts.FACTORIES` with a live "built-ins plus registry" view, replaces `type2factory` and `factory2type` with live maps, answers `getAccountFactory(Account)` by `accountClass().isInstance`, and answers `getLocalizedLoginTypeName` with `displayName()`. A mod therefore never writes `MixinAccounts`, and older mods that mutate the static tables directly keep working.
+
+| Requirement | Practice |
+| --- | --- |
+| Registration timing | register in `onInitialize`; after the freeze it is rejected |
+| Namespace | the namespace of `id()` must equal the registering mod id |
+| Storage location | use the storage the API and HMCL provide, do not invent paths |
+| Sensitive data | tokens go to `writePrivateData`; passwords and tokens never reach logs |
+| Refresh and logout | must be reentrant; a double click must not start a second login |
+| Network failures | map to an explicit state and message, never swallow silently |
+
+## 24. Download API: composition and priority
+
+```java
+public final class MyDownloadProviderFactory implements DownloadProviderFactory {
+    @Override
+    public String name() {
+        return "my-mirror";
+    }
+
+    @Override
+    public DownloadProvider create() {
+        return new DownloadProvider();
+    }
+
+    @Override
+    public int priority() {
+        return 100;
+    }
+
+    @Override
+    public boolean supports(DownloadSource source) {
+        return source == DownloadSource.DEFAULT;
+    }
+}
+
+// onInitialize
+DownloadSources.register(new MyDownloadProviderFactory());
+```
+
+Composition happens when HMCL asks for a download provider: `MixinDownloadProviders` calls `DownloadSources.compose` at the return of `getDownloadProvider`, wrapping the native provider as the primary source and the registered sources as extras. The composite provider merges only the candidate-list methods: version lists, loader metadata, Forge, NeoForge, and Cleanroom version lists, asset objects, download candidates, and version-list candidates, always with native candidates first. The primary provider still owns version lists, the cache repository, and mirror settings; extras do not take those over.
+
+`supports(DownloadSource)` decides participation: `compose` only considers factories that declare support for `DownloadSource.DEFAULT`; the older candidate-list entry `candidates(source, baseline)` instead filters by the supplied strategy and appends extras in ascending `priority` after the baseline.
+
+| Rule | Meaning |
+| --- | --- |
+| Do not block the UI thread | `create` only builds an object; networking stays in HMCL download tasks |
+| Fall back on failure | an extra source that throws is logged and skipped, never blocking startup |
+| Resume and cancel | handled by HMCL download tasks; do not reimplement them |
+| Priority | lower values come first, but always after the primary source |
+
+## 25. Launch API: LauncherProvider and LaunchEnvironment
+
+All four interface methods must be implemented; `inject` is the one capability every provider shares, including providers that only add environment entries:
+
+```java
+public interface LauncherProvider {
+    String name();
+
+    boolean handles(LaunchContext context);
+
+    Object launch(LaunchContext context) throws Exception;
+
+    void inject(LaunchEnvironment environment) throws Exception;
+}
+```
+
+A provider that only injects, and never takes over the launch, returns `false` from `handles` and passes the launch straight back to the default logic:
+
+```java
+public final class MyEnvProvider implements LauncherProvider {
+    @Override
+    public String name() {
+        return "my-env";
+    }
+
+    @Override
+    public boolean handles(LaunchContext context) {
+        return false;
+    }
+
+    @Override
+    public Object launch(LaunchContext context) throws Exception {
+        return context.launcher().launch();
+    }
+
+    @Override
+    public void inject(LaunchEnvironment environment) {
+        environment.env("MY_FLAG", "1")
+                .property("my.option", "true")
+                .jvm("-XX:+UseG1GC")
+                .game("--demo");
+    }
+}
+
+// onInitialize
+LaunchStrategies.register(new MyEnvProvider());
+```
+
+`LaunchEnvironment` write methods return the receiver, so they chain; reading uses the same names without arguments:
+
+| Method | Written to | Ends up as |
+| --- | --- | --- |
+| `env(name, value)` | environment map | process environment |
+| `property(name, value)` | system property map | JVM argument `-Dname=value` |
+| `jvm(argument)` | JVM argument list | JVM arguments |
+| `game(argument)` | game argument list | game command line |
+
+`LaunchContext` is a record with the fields `instanceId`, `instanceRoot`, `gameVersion`, `repository`, `launcher`, `authInfo`, and `launchOptions`. It deliberately contains no HMCL `GameInstance` or `Version`: `LaunchContexts.from` reads the `instance`, `authInfo`, and `options` fields of `Launcher` plus the instance `getId`, `getVersion`, and `getRepository` methods reflectively, absorbing the difference between the two version lines.
+
+A provider that takes over the launch implements all four methods, decides per instance, and hands control back inside `launch` so that takeover cannot loop forever:
+
+```java
+public final class MyStrategy implements LaunchStrategy {
+    @Override
+    public String name() {
+        return "my-strategy";
+    }
+
+    @Override
+    public boolean handles(LaunchContext context) {
+        return "dev".equals(context.instanceId());
+    }
+
+    @Override
+    public Object launch(LaunchContext context) throws Exception {
+        return context.launcher().launch();
+    }
+
+    @Override
+    public void inject(LaunchEnvironment environment) {
+    }
+}
+```
+
+The bridge sits on `DefaultLauncher`: at the entry of `launch` it selects the first provider whose `handles` returns true and calls its `launch`, with a thread-local flag that stops a strategy from re-entering the injection; at the return of `getEnvVars` it merges environment entries, and at the return of `appendJvmArgs` it appends `-D` properties and JVM arguments. Injection runs for every provider, not just the one that took over, and a provider that throws is ignored so startup is never blocked.
+
+| Rule | Meaning |
+| --- | --- |
+| Append only | leave every other HMCL argument untouched; an environment key with the same name takes the provider value, so never reuse a native key |
+| No secrets | tokens, passwords, and device identifiers never enter environment or JVM arguments |
+| Applicability | `handles` does lightweight checks only, no disk or network access |
+| Cancellation | once a launch is cancelled, stop injecting and do not call `launch` again |
+
+## 26. Modpack API: providers, install context, rollback
+
+```java
+public final class MyModpackProvider implements FLFModpackProvider {
+    @Override
+    public String name() {
+        return "mymod-zip";
+    }
+
+    @Override
+    public FLFModpack readManifest(FLFModpackArchive archive, Path file) {
+        try {
+            String text = archive.readText("mymod.json");
+            return text == null || text.isBlank() ? null : MyModpack.fromJson(text);
+        } catch (IOException notMine) {
+            return null;
+        }
+    }
+
+    @Override
+    public Object createCompletionTask(String instanceId, FLFGameRepository repository) {
+        return null;
+    }
+
+    @Override
+    public Object createUpdateTask(String instanceId, FLFGameRepository repository,
+                                   Path archive, FLFModpack modpack, Set<String> excludedFiles) {
+        return null;
+    }
+}
+```
+
+`readManifest` returning `null` means "not my type", and HMCL moves on to the next provider; returning an instance converts it into an HMCL `Modpack` that carries this provider. `createCompletionTask` and `createUpdateTask` return an HMCL `Task`, or `null` when there is nothing to do.
+
+The install context is a record with fixed fields: repository, instance id, instance directory, archive, and the excluded-file set:
+
+```java
+public final class MyModpack implements FLFModpack {
+    // implement name, author, version, gameVersion, description, manifest as needed
+
+    @Override
+    public void install(FLFModpackInstallContext context) throws Exception {
+        Path staging = context.instanceRoot().resolveSibling(context.instanceId() + ".staging");
+        // unpack into staging, verify, then replace and delete staging
+    }
+}
+```
+
+The adapter creates the install task with a name built from the instance id. Rollback belongs inside `install`: write to a staging directory, replace the real directory only after success, and delete staging on any failure while keeping the old instance. Never unpack file by file directly into the instance directory, because a failure leaves a half-installed state.
+
+| Constraint | Meaning |
+| --- | --- |
+| Manifest version | stay compatible with the four-part version policy, no separate semantic version |
+| Unique type | one `name()` can be registered once; duplicates throw |
+| Excluded files | respect the excluded set from the context, do not overwrite anyway |
+| Progress | report through `FLFTasks` or the HMCL task chain, not a custom window |
+
+## 27. UI API: pages, buttons, settings sections
+
+```java
+FLFHMCLUIApi api = FLFHMCLUIApi.instance();
+
+api.registerCategory("mymod", "My Features");
+
+api.registerPage("mymod:home", () -> new FLFPage("My Page",
+        FLFComponents.column(
+                FLFComponents.title("Provided by the mod"),
+                FLFComponents.card(FLFComponents.label("This page contains no Mixin")))));
+
+api.registerPageButton("mymod", "home-button", "Open page", SVG.OPEN_IN_NEW, "mymod:home");
+
+api.registerSettingsSection(SettingsArea.LAUNCHER, "My Settings",
+        FLFComponents.card(FLFComponents.label("Appended at the end of launcher general settings")));
+
+api.registerSettingsSection(SettingsArea.GAME, "My Settings",
+        FLFComponents.card(FLFComponents.label("Covers both global presets and per-instance settings")));
+```
+
+| Method | Constraint |
+| --- | --- |
+| `registerCategory(id, name)` | the id is namespaced to the current mod; duplicates return the existing category |
+| `registerButton(categoryId, id, title, action)` | the category must exist, otherwise `IllegalArgumentException` |
+| `registerButton(categoryId, id, title, SVG, action)` | uses a built-in HMCL icon |
+| `registerPageButton(categoryId, id, title, pageId)` | `pageId` must look like `modid:path` |
+| `registerPage(pageId, Supplier)` | the factory runs once per open; never return the same node twice |
+| `openPage(pageId)` | returns `false` when unknown, otherwise navigates on the FX thread |
+| `registerSettingsSection(area, title, content)` | appends at the end of the page, never between original sections |
+
+Settings sections cover exactly five areas: `LAUNCHER`, `DOWNLOAD`, `ABOUT`, `HELP`, and `GAME`. The content is a node or a deferred supplier; a plain node is wrapped in a card and a `ComponentList` is used as is. When the page already exists, a newly registered section is appended to the live page immediately, so registering before or after page creation both work.
+
+Other pages are reached through location ids, the stable UI API identifiers that do not depend on HMCL class names:
+
+```java
+Identifier page = UiLocations.SETTINGS_DOWNLOAD;
+api.onPage(page, node -> { /* runs once when the page first appears */ });
+api.inject(page, UiLocations.SLOT_CONTENT, UiPlacement.BOTTOM,
+        FLFComponents.card(FLFComponents.label("Appended to the download settings page")));
+
+api.registerDataProvider(page, ctx -> {
+    ctx.provide("threads", 8);
+    ctx.add(FLFComponents.label("Current threads: " + ctx.value("threads")));
+});
+api.registerExecutor(Identifier.of("mymod", "apply"), ctx -> saveThreads(ctx.value("threads")));
+```
+
+| Role | Timing | Purpose |
+| --- | --- | --- |
+| `UiDataProvider` | after the container is ready, before hooks, every page creation | supply current values and add nodes |
+| `UiInitializer` | first creation of the page only | write initial values without overwriting user edits |
+| `UiExecutor` | triggered explicitly by a button or command | run the real action, decoupled from the node |
+
+Every registration method may be called from any thread; the parts that touch the interface switch to the FX thread internally. Page factories, hooks, data providers, initializers, and executors all run on the FX thread. Container resolution tries the scroll pane content, a `rootPane` field, the center area, and the first vertical container in turn, retrying on the FX queue for up to 80 pulses when the container is not ready yet; pages with registered settings sections get a higher retry budget.
+
+> 📷 Suggested image: a screenshot of HMCL with a custom sidebar category and button, and a page registered by the mod open, annotating the sidebar, page title, and back button. (image pending)
+
+## 28. Adapters, Mixin strategy, HMCL versions
+
+Mixins exist only in the adapter layer and do exactly one job: connect an HMCL call site to the API.
+
+| jar | Mixin | Target | Purpose |
+| --- | --- | --- | --- |
+| `flf-api` | `MixinRootPage` | `RootPage` constructor | broadcast UI ready |
+| `flf-api` | `MixinDefaultGameRepository` | `refresh`, `renameInstance`, `removeInstanceFromDisk` | instance events and cancellation |
+| `flf-api` | `MixinUpdateChecker` | update check entry | disable the built-in update check |
+| `flf-api-account` | `MixinAccounts` | account static tables and two lookups | live views and display names |
+| `flf-api-download` | `MixinDownloadProviders` | `getDownloadProvider` | compose download sources |
+| `flf-api-launch` | `MixinDefaultLauncher` | `launch`, `getEnvVars`, `appendJvmArgs` | launch takeover and injection |
+| `flf-api-modpack` | `MixinModpackHelper` | `providers`, `getProviderByType`, `readModpackManifest` | modpack types and auto detection |
+| `flf-ui-api` | twelve page Mixins | root page, decorator pages, settings pages | sidebar, pages, settings sections |
+
+Four rules hold throughout: Mixin configs keep `remap = false`, `compatibilityLevel` set to `JAVA_17`, and `defaultRequire` set to `1`; business classes never live in a mixin package, or Mixin scanning treats them as mixins; reflection is preferred over compile-time binding, which is why `FLFTasks`, `FLFDialogs`, the two-argument overload of `FLFComponents.title`, and the class-name matching in `SettingsArea.GAME` all work the way they do; when a target class may disappear, drop `required` to `false` so a failed injection only leaves a warning.
+
+The main break on the HMCL side is 3.17, and the adapter layer branches on it:
+
+| Capability | 3.14-3.16 | 3.17 |
+| --- | --- | --- |
+| task dialog | reflectively call `Controllers.taskDialog` | `TaskManager` with `TaskExecutorDialogPane` |
+| download sources | append to the candidate list | compose a single provider |
+| instance events | HMCL `EventBus` | injection at repository entry points |
+| UI ready | `RootPage$Skin` | `RootPage` constructor |
+| game settings page | `GameSettingsPage(Class)` | `GameSettingsPage(Class, ObservableValue)` |
+| modpack manifest | `readManifest` with a charset parameter | `readManifest` without a charset |
+| instance type | `Version` | `GameInstance` |
+
+The compile target is 3.17.2 and the runtime range is 3.14 through 3.17. The test environment keeps both the 3.16.4 and 3.17.2 jars; switch versions with the `-PhmclVersion` or `-PhmclJar` build parameters instead of editing dependencies by hand. Versions older than 3.14, from 3.4 through 3.13, need per-version adaptation, and HMCL 2.x uses the legacy provider without initializing JavaFX mods; those cases are documented separately.
+
+## 29. Threading and JavaFX rules
+
+| Operation | Thread | Note |
+| --- | --- | --- |
+| event listeners | triggering thread | no FX switch, no implicit async |
+| `FLFTasks.submit`, `tasks`, `status`, `openTaskList` | FX | otherwise `IllegalStateException` |
+| `TaskHandle.completion` | any | you may wait for the result in the background |
+| `TaskHandle.cancel` and property reads | FX | they touch JavaFX controls |
+| registry reads | any | methods are synchronized and snapshots are safe to iterate |
+| registry writes | initialization | throws after the freeze |
+| UI API registration methods | any | they switch to FX internally |
+| page hooks, data providers, executors | FX | guaranteed by the dispatch point |
+| `FLFDialogs` methods | any | they switch to FX internally |
+| `FLFGameInstaller.ensure` | background | it runs the task synchronously, never on FX |
+
+There is one hard rule for the interface: JavaFX nodes may only be modified on the FX thread. Use `Platform.runLater` or the UI API registration methods when crossing threads, and never call `setText` from a download callback. On shutdown, unregister event handles, stop your own thread pools, and close file handles; use daemon threads or explicit stops so no process lingers after the launcher exits.
+
+## 30. Complete hello-mod example
+
+`fabric.mod.json` declares the dependencies, with the version placeholder expanded by the build:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "hello",
+  "version": "${version}",
+  "name": "Hello Mod",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.example.hello.HelloMod"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "flf-api": ">=2.0.0",
+    "flf-ui-api": ">=2.0.0"
+  }
+}
+```
+
+One entrypoint uses a registry, a page, events, and a task together:
+
+```java
+package com.example.hello;
+
+public final class HelloMod implements ModInitializer {
+    public static final Registry<Greeter> GREETERS = Registries.track(
+            Registry.create(RegistryKey.of("hello:greeters", Greeter.class)));
+
+    @Override
+    public void onInitialize() {
+        GREETERS.register(Identifier.of("hello", "default"), name -> "Hello, " + name);
+
+        FLFHMCLUIApi api = FLFHMCLUIApi.instance();
+        api.registerCategory("hello", "Hello");
+        api.registerPage("hello:home", () -> new FLFPage("Hello",
+                FLFComponents.column(FLFComponents.label("From the hello mod"))));
+        api.registerPageButton("hello", "home", "Open the Hello page", SVG.INFO, "hello:home");
+
+        LifecycleEvents.UI_READY.register(() -> FLFDialogs.info("Hello", "UI is ready"));
+
+        InstanceEvents.REFRESHED.register(event -> Platform.runLater(() -> {
+            String title = GREETERS.get(Identifier.of("hello", "default"))
+                    .map(greeter -> greeter.greet("world"))
+                    .orElse("no greeter");
+            FLFTasks.submit(Task.runAsync("Hello task", () -> { }), title);
+        }));
+    }
+
+    @FunctionalInterface
+    public interface Greeter {
+        String greet(String name);
+    }
+}
+```
+
+Verification order: build the jar, drop it into the launcher `mods` directory, and watch for the four readiness lines in the startup log (core ready, registries frozen, UI ready, sidebar injected; the log text is localized by the launcher language, while ids stay literal). The sidebar then shows a Hello category and an "Open the Hello page" button; clicking it opens the mod page and the back button returns; refreshing the instance list shows a short task named Hello in the task pane.
+
+> 📷 Suggested image: the hello-mod startup log fragment next to a sidebar screenshot, marking the four readiness lines and the new category. (image pending)
+
+## 31. Test matrix
+
+| Scenario | Action | Expected |
+| --- | --- | --- |
+| Build | `gradlew.bat buildAll` | six jars produced, no warnings |
+| Start 3.17.2 | install every jar and start | main window appears, four readiness lines present |
+| Start 3.16.4 | same, switching the testbed jar | tasks use the legacy dialog branch, everything else works |
+| Missing dependency | only the business mod, no API | Fabric refuses to load it at discovery time |
+| Registration after freeze | register inside the UI ready event | `IllegalStateException` |
+| Duplicate id | register the same id twice | `IllegalArgumentException` |
+| Wrong namespace | register under someone else's namespace | `IllegalArgumentException` |
+| Invalid page id | page id without a colon | `IllegalArgumentException` |
+| Settings section | open the matching settings page | the section appears at the end of the page |
+| Slot injection | inject into the download settings content slot | the node is appended to the content area |
+| Task cancellation | submit then cancel immediately | the completion value is false and no files remain |
+| Launch injection | start a game and inspect process arguments | custom environment entries and `-D` properties appear |
+| Download composition | register a source and inspect candidates | native candidates first, extras after |
+| Modpack detection | build an archive with the custom manifest | detected as the custom type |
+| Account round trip | write metadata then read it back | factory lookup succeeds and names match |
+| Unregistering | unregister then fire the event again | the listener no longer runs |
+
+Run `scripts/run-testbed.ps1` for real during regression; compiling alone never covers injection points, and a missing Mixin target only surfaces at startup.
+
+## 32. Twelve pitfalls
+
+1. **Registering after UI ready**: the registries are already frozen and registration throws `IllegalStateException`; move the registration back into the entrypoint.
+2. **Business classes in a mixin package**: Mixin scanning errors on classes that are not mixins; keep business code in business packages and only adapters in mixin packages.
+3. **Touching the UI from a background thread**: direct node edits or `FLFTasks.submit` throw; switch back to FX or use the UI API.
+4. **Relying on listener order**: equal priorities only guarantee a stable sort, which is not a contract across versions; express order with phases only.
+5. **Ignoring cancellation**: continuing to write files after a cancel leaves half-finished output; check each stage and clean up.
+6. **Importing HMCL internals directly**: it compiles but throws `NoSuchMethodError` at runtime on another version; use the stable interfaces.
+7. **Registering the same id twice**: the exception aborts every later registration; use `tryRegister` where failure is acceptable.
+8. **Page ids without a namespace**: registration throws; page ids must be `modid:path` with the caller's own namespace.
+9. **Creating buttons before the category**: `registerButton` throws about an unregistered sidebar category; the category comes first.
+10. **Blocking inside a provider**: download sources, launch injection, and listeners must not perform blocking I/O or they stall startup or the UI.
+11. **Overwriting native arguments or injecting secrets**: launch injection only appends, and sensitive values never enter environment or JVM arguments.
+12. **Depending on an automatic shutdown broadcast**: `SHUTDOWN` requires an explicit `FLFApi.onShutdown()`; without it the cleanup never runs.

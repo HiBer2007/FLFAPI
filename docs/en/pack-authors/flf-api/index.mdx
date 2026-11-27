@@ -36,6 +36,45 @@ FLF API is not something users are expected to install themselves. If a pack con
 
 Selection rule: **ship only the domain modules actually used**. Extra modules do not add features; they only widen the version-conflict surface.
 
+### 2.1 Exact module table
+
+The previous table answers "whether to install"; this one answers "which file, and how to write the version".
+
+| Module | Mod ID | Jar file name | Four-part version | Direct dependency | When to choose it |
+|---|---|---|---|---|---|
+| Core | `flf-api` | `flf-api-2.2.2.17.jar` | 2.2.2.17 | `fabricloader` 0.16.0 or later | Events, registries, tasks, game model |
+| UI | `flf-ui-api` | `flf-ui-api-2.4.2.17.jar` | 2.4.2.17 | `flf-api`, `fabricloader` | Sidebar, pages, settings sections, page hooks |
+| Account | `flf-api-account` | `flf-api-account-1.0.2.17.jar` | 1.0.2.17 | `flf-api` | Account types, login methods |
+| Download | `flf-api-download` | `flf-api-download-1.0.2.17.jar` | 1.0.2.17 | `flf-api` | Download sources, candidate ordering |
+| Launch | `flf-api-launch` | `flf-api-launch-1.2.2.17.jar` | 1.2.2.17 | `flf-api` | Taking over launch, injecting environment variables or JVM arguments |
+| Modpack | `flf-api-modpack` | `flf-api-modpack-1.1.2.17.jar` | 1.1.2.17 | `flf-api` | Modpack types, manifest auto-detection |
+| Task | Inside core | No separate jar | 2.2.2.17 | — | Long-task progress and cancellation, shipped with the core |
+
+Three hard rules:
+
+- All six jars must share the last two segments. `2.17` reads as "FLFHMCL generation 2, HMCL 3.17 line"; within one installation the first two segments may differ, so `2.2.2.17` next to `1.0.2.17` is normal.
+- `flf-test-1.0.2.17.jar` and `flf-test-two-1.0.2.17.jar` are development test mods, not part of the release set. Do not ship them in a pack.
+- Without the core, Fabric fails during dependency resolution; without a domain module, and when the business mod does not declare that dependency, the launcher still starts but the feature is absent.
+
+### 2.2 Dependency graph
+
+```mermaid
+graph TD
+  Agent["FLFHMCL Agent 2.1.8"] --> Loader["Fabric Loader 0.19.3"]
+  Core["flf-api 2.2.2.17 core"] --> Loader
+  UI["flf-ui-api 2.4.2.17"] --> Core
+  Account["flf-api-account 1.0.2.17"] --> Core
+  Download["flf-api-download 1.0.2.17"] --> Core
+  Launch["flf-api-launch 1.2.2.17"] --> Core
+  Modpack["flf-api-modpack 1.1.2.17"] --> Core
+  Business["Business mods"] --> Core
+  Business --> UI
+  Business --> Launch
+  Business --> Modpack
+```
+
+An arrow means "must also be present at runtime", not "shade the other jar into yours". UI, Account, Download, Launch, and Modpack depend only on the core and never on each other; business mods link to the domain modules they use, and modules that are not used should not be installed.
+
 ## 3. Version matrix
 
 FLF API uses a four-part version:
@@ -57,6 +96,19 @@ flf-api-download-1.0.2.17.jar
 
 Do not mix a 3.16 core with a 3.17 UI API. Before upgrading the HMCL major line, confirm that a matching FLF API variant exists.
 
+### 3.1 Builds per HMCL line
+
+| HMCL version | Core build | Last two segments | Status | Pack action |
+|---|---|---|---|---|
+| 3.14.x | 1.2.2.14 | `.2.14` | Available | Use `.2.14` for the whole set; former name `1.2.0-hmcl3.14` |
+| 3.15.x | 1.2.2.15 | `.2.15` | Available | Use `.2.15` for the whole set; former name `1.2.0-hmcl3.15` |
+| 3.16.x | 1.2.2.16 | `.2.16` | Available | Use `.2.16` for the whole set; former name `1.2.0-hmcl3.16` |
+| 3.17.x (including 3.17.2) | 2.2.2.17 | `.2.17` | Current | The examples on this page; do not substitute the 3.16 batch |
+| 3.13 and earlier | No matching build | — | Unavailable | Limited by HMCL's own JDK/JavaFX support |
+| HMCL 2.x | Not applicable | — | Unavailable | The legacy provider uses Swing and never initializes JavaFX mods |
+
+Read the table in order: pick the last two segments from the HMCL line users actually run, then take every module from that same batch. A `1.2.2.16` core with a `.2.17` UI is a cross-line mix; the usual result is `@Mixin target ... was not found` or `NoSuchMethodError`. The 3.17 line currently compiles against 3.17.2, and 3.17.0.364 has also passed startup verification.
+
 ## 4. fabric.mod.json dependencies
 
 Business mods must declare the modules they actually use:
@@ -72,6 +124,91 @@ Business mods must declare the modules they actually use:
 ```
 
 Do not declare UI when only core is used, and do not mark a client-only UI module as a server requirement. Declare the minimum usable version rather than a single exact patch, so pack authors can upgrade.
+
+### 4.1 Complete examples for four cases
+
+All four blocks below are a business mod's own `fabric.mod.json`; the field names can be copied as-is. `"version": "${version}"` is expanded by Gradle during packaging. When you inspect a finished jar you see the expanded four-part number, which is expected.
+
+Core only:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "pack-core-demo",
+  "version": "${version}",
+  "name": "Pack Core Demo",
+  "environment": "client",
+  "entrypoints": {
+    "main": ["com.example.packcore.CoreDemo"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "flf-api": ">=2.2.2.17"
+  }
+}
+```
+
+Using UI:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "pack-ui-demo",
+  "version": "${version}",
+  "name": "Pack UI Demo",
+  "environment": "client",
+  "entrypoints": {
+    "main": ["com.example.packui.UiDemo"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "flf-api": ">=2.2.2.17",
+    "flf-ui-api": ">=2.4.2.17"
+  }
+}
+```
+
+Using Launch:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "pack-launch-demo",
+  "version": "${version}",
+  "name": "Pack Launch Demo",
+  "environment": "client",
+  "entrypoints": {
+    "main": ["com.example.packlaunch.LaunchDemo"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "flf-api": ">=2.2.2.17",
+    "flf-api-launch": ">=1.2.2.17"
+  }
+}
+```
+
+Using Modpack:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "pack-modpack-demo",
+  "version": "${version}",
+  "name": "Pack Modpack Demo",
+  "environment": "client",
+  "entrypoints": {
+    "main": ["com.example.packmodpack.ModpackDemo"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "flf-api": ">=2.2.2.17",
+    "flf-api-modpack": ">=1.1.2.17"
+  }
+}
+```
+
+None of the four examples declares `hmcl`, because keeping HMCL internal types out of business mods is exactly what FLF API is for. Add `"hmcl": ">=3.17"` only when the mod directly imports `org.jackhuang.hmcl.*`, and treat it as a hard constraint that makes the mod usable on that HMCL line only.
 
 ## 5. Packaging layout
 
@@ -94,6 +231,42 @@ Check:
 - no test mods;
 - versions match `fabric.mod.json`.
 
+### 5.1 Pre-release checklist
+
+Both platform and business jars go into the launcher working directory, not the game instance's `.minecraft/mods`:
+
+```text
+<launcher working directory>/
+├─ runtime/agents/FLFHMCL-2.1.8.jar
+└─ mods/
+   ├─ flf-api-2.2.2.17.jar
+   ├─ flf-ui-api-2.4.2.17.jar
+   ├─ flf-api-launch-1.2.2.17.jar
+   ├─ flf-api-modpack-1.1.2.17.jar
+   └─ my-business-mod-1.0.0.jar
+```
+
+Tick each item:
+
+- [ ] The agent is present and at least 2.1.6; without it the log contains no `[FLF]` lines at all.
+- [ ] All six platform jars share the last two segments and match the local HMCL line.
+- [ ] Each mod ID appears once, and `mods/` holds no stale version, for example `flf-api-2.1.2.17.jar` next to `flf-api-2.2.2.17.jar`.
+- [ ] No `-sources`, `-javadoc`, or `-dev` jars; `installMods` actively excludes them as well.
+- [ ] No API, HMCL, or JavaFX classes are shaded into business jars; business jars are thin.
+- [ ] No `flf-test-*.jar` or `flf-test-two-*.jar`; those are development verification mods.
+- [ ] Unzip any jar: `fabric.mod.json` has a `version` matching the file name, and every `depends` minimum is not higher than the jar actually shipped.
+- [ ] The same batch is not deployed to both the launcher `mods/` and an instance `.minecraft/mods`.
+
+Upgrade by replacing the whole directory, not file by file: move every old jar out first, then add the new batch. Replacing only the core or only the UI is the most common cross-line mix, and the version line in the log shows immediately whether the swap was complete.
+
+### 5.2 Duplicate and test-mod exclusion
+
+- Fabric Loader already rejects a duplicate mod ID during discovery (`duplicate mod <id>`); if one ever reaches the entrypoint stage, the agent checks once more and logs `HMCLGameProvider: duplicate mod id detected, skipping: <modId>` (translated from the source log).
+- Duplicates usually come from three habits: overwriting the core during an upgrade but forgetting the old jar; placing the same jar in both the launcher `mods/` and an instance `.minecraft/mods`; packaging the sample test mods as business mods.
+- Test mods register demo accounts, modpack types, launch strategies, and download sources. Shipping them inflates the registry count and shows users meaningless sidebar entries and pages, so they must be excluded.
+
+> 📷 Suggested image: the pack's `mods/` directory with six platform jars and one business jar, file names and versions clearly readable, and no `flf-test` present. (image pending)
+
 ## 6. UI and language
 
 UI API lets mods register sidebar categories, pages, and settings sections. Pack authors should verify:
@@ -102,6 +275,37 @@ UI API lets mods register sidebar categories, pages, and settings sections. Pack
 - native HMCL pages are not replaced;
 - settings have defaults, so the pack starts without user configuration;
 - removing a mod does not leave an unparseable configuration.
+
+### 6.1 Settings integration example
+
+Appending a section to a settings page takes one call, with the signature `registerSettingsSection(SettingsArea area, String title, Supplier<? extends Node> content)`. `SettingsArea` is a nested enum of `FLFHMCLUIApi`, so the import must include the outer class:
+
+```java
+import com.hibernet.flfmod.uiapi.FLFComponents;
+import com.hibernet.flfmod.uiapi.FLFHMCLUIApi;
+import com.hibernet.flfmod.uiapi.FLFHMCLUIApi.SettingsArea;
+
+public final class PackSettings {
+    public static void register() {
+        FLFHMCLUIApi api = FLFHMCLUIApi.instance();
+        api.registerSettingsSection(SettingsArea.GAME, "pack.settings.title",
+                () -> FLFComponents.card(
+                        FLFComponents.label("Recommended memory: 4096 MB"),
+                        FLFComponents.button("Apply recommended settings", PackSettings::apply)));
+    }
+
+    private static void apply() {
+        // Write this mod's own configuration; never change native HMCL settings
+    }
+}
+```
+
+- Sections are only appended at the end of a page, never inserted between native HMCL sections; `GAME` covers both the global preset and per-instance settings.
+- With a `Supplier`, the content is created once per page instance, which suits stateful controls; passing a `Node` reuses the same instance.
+- A title written as an i18n key is translated when possible; otherwise the raw key is shown.
+- Verify by opening Settings → General or the game settings and scrolling to the bottom. During development with `flf-test` installed, `-Dflf.test.openSettings=true` builds the settings page immediately after startup.
+
+> 📷 Suggested image: the bottom of the Settings → General page showing the section title and card added by a business mod. (image pending)
 
 ## 7. Launch environment injection
 
@@ -112,6 +316,55 @@ Launch API's `LauncherProvider` can inject environment variables and JVM argumen
 - never put account tokens into JVM arguments or logs;
 - test cancellation and temporary-file cleanup.
 
+### 7.1 LauncherProvider injection example
+
+The interface has four fixed method signatures: `String name()`, `boolean handles(LaunchContext context)`, `Object launch(LaunchContext context) throws Exception`, and `void inject(LaunchEnvironment environment) throws Exception`. An injection-only provider returns `false` from `handles`:
+
+```java
+import com.hibernet.flfmod.api.launch.LaunchContext;
+import com.hibernet.flfmod.api.launch.LaunchEnvironment;
+import com.hibernet.flfmod.api.launch.LaunchStrategies;
+import com.hibernet.flfmod.api.launch.LauncherProvider;
+
+public final class PackLaunchProvider implements LauncherProvider {
+
+    @Override
+    public String name() {
+        return "pack-env";                  // registered as <modId>:pack-env; only [a-z0-9_.-] allowed
+    }
+
+    @Override
+    public boolean handles(LaunchContext context) {
+        return false;                       // do not take over launch, inject only
+    }
+
+    @Override
+    public Object launch(LaunchContext context) throws Exception {
+        return context.launcher().launch(); // when taking over, fall back to HMCL's default launch
+    }
+
+    @Override
+    public void inject(LaunchEnvironment environment) {
+        environment.env("PACK_PROFILE", "balanced")
+                   .property("pack.profile", "balanced")
+                   .jvm("-XX:+UseG1GC");
+    }
+}
+```
+
+Register it in `ModInitializer#onInitialize`:
+
+```java
+LaunchStrategies.register(new PackLaunchProvider());
+```
+
+- `LaunchEnvironment` exposes four channel pairs: `env`/`environment()`, `property`/`systemProperties()`, `jvm`/`jvmArguments()`, and `game`/`gameArguments()`. `LaunchContext` exposes `instanceId`, `instanceRoot`, `gameVersion`, `repository`, and `launcher`.
+- Every provider's `inject` runs even when another provider has taken over the launch; an exception from a single `inject` is caught and does not block startup.
+- An exception from `handles` affects only that provider, and selection continues.
+- The registry ID is `ModIds.current()` plus `name()`; a colon or uppercase letter in `name()` throws `IllegalArgumentException: illegal id path`.
+- Use uppercase environment variable names and test on both Windows and Linux; build paths from `instanceRoot` instead of hardcoding drive letters.
+- Never write account tokens into `jvm()` or `env()`: they end up on the process command line and in logs.
+
 ## 8. Custom modpack types
 
 Modpack API lets mods register new modpack formats. For pack authors this means:
@@ -120,6 +373,13 @@ Modpack API lets mods register new modpack formats. For pack authors this means:
 - the install context provides target directories and progress;
 - failure must roll back and leave no half-created instance;
 - version fields must remain compatible with the four-part FLF API version.
+
+### 8.1 Delivery constraints for a custom type
+
+- The `type` in the pack manifest must equal the registered ID; when the type is not registered, HMCL treats the file as an ordinary archive.
+- The install context supplies the target directory and progress, so the pack must not hardcode absolute paths or assume the target sits inside the game directory.
+- A failed install must roll back and leave no half-created instance; a retry should start from a clean state.
+- When exporting a pack, do not copy the launcher `mods/` platform jars into the game instance; that gives recipients a duplicate FLF API set.
 
 ## 9. Test matrix
 
@@ -134,6 +394,25 @@ Modpack API lets mods register new modpack formats. For pack authors this means:
 | Overwrite upgrade | Old jars replaced, no duplicate mod IDs |
 | Remove business mod | Launcher still starts, no residual crash |
 
+### 9.1 Ten-row acceptance matrix
+
+| # | Scenario | Configuration | Expected | Evidence |
+|---|---|---|---|---|
+| 1 | Core only | `flf-api` plus one business mod using only events or tasks | Main window opens, registries freeze | `[FLF] flf-api 2.2.2.17 ready`, `registries frozen (0 registries)` |
+| 2 | Core + UI | Add `flf-ui-api` | Sidebar category appears and a section shows at the end of settings | `[FLF-UIApi] sidebar injection complete: 1 category`, `[FLF] UI ready` |
+| 3 | Core + Launch | Add `flf-api-launch` | The launch command contains the injected `-D` or environment variable | The java command line in the launch log |
+| 4 | Core + Modpack | Add `flf-api-modpack` | The custom pack type is detected and installed | `modpack auto-detection succeeded` |
+| 5 | Core missing | Only a domain jar | Fabric dependency resolution fails and the main window never opens | `... requires ... of flf-api, which is missing!` |
+| 6 | Duplicate jar | Two copies of the same ID in `mods/` | Only one loads, the later one is explicitly skipped | `duplicate mod flf-api` or `duplicate mod id detected, skipping: <modId>` |
+| 7 | Version mismatch | Core and UI last two segments differ | Startup fails or features are missing | `NoSuchMethodError` or `@Mixin target ... was not found` |
+| 8 | Cross-line mix | A 3.16 batch on 3.17 | Explicit incompatibility, no silent fallback | `Incompatible mods found!`, `Mod resolution failed` |
+| 9 | Overwrite upgrade | Install `.2.16`, then overwrite with `.2.17` | Old jars replaced, no duplicate IDs | `[FLF] flf-api 2.2.2.17 ready` |
+| 10 | Remove business mod | Delete the business jar and its config | The launcher still starts, no residual crash | No `ERROR` lines, no empty sidebar category |
+
+Run every row on the target HMCL line; 3.14 through 3.16 need their own batch and cannot be replaced by the 3.17 one. Record three things per test: the HMCL version, the full names of the six jars, and the `[FLF] flf-api ... ready` log line, so a rollback can restore exactly that state.
+
+> 📷 Suggested image: the log window with four highlighted lines: `flf-api ... ready`, `registries frozen`, `UI ready`, and `duplicate mod id detected`. (image pending)
+
 ## 10. Migration
 
 When moving a mod from direct HMCL internals:
@@ -143,6 +422,19 @@ When moving a mod from direct HMCL internals:
 3. Replace direct UI mutation with events/registries.
 4. Declare module dependencies in `fabric.mod.json`.
 5. Start-test each target HMCL version from 3.14 through 3.17.
+
+### 10.1 Migration checklist
+
+- [ ] Run `grep -R "org.jackhuang.hmcl" src/` to list every direct reference, then decide case by case whether it can become a stable FLF API type.
+- [ ] Move events to `register` on `LifecycleEvents`, `InstanceEvents`, `GameEvents`, and `DownloadEvents`.
+- [ ] Move registration to `AccountTypes`, `ModpackTypes`, `LaunchStrategies`, and `DownloadSources`; never mutate HMCL static tables directly.
+- [ ] Move UI work to the `FLFHMCLUIApi` sidebar, pages, and settings sections, and delete `@Mixin` code that existed only to inject UI.
+- [ ] Move long-running work to `FLFTasks` and `TaskHandle`; `FLFTasks` must be called on the JavaFX application thread.
+- [ ] Stop referencing agent internals: `FLFAgent`, `HMCLGameProvider`, `HMCLVersionDetector`, `Log4jLogHandler`, `FLFLogger`, and `PlatformUtils`.
+- [ ] Declare the modules actually used in `fabric.mod.json` and set `environment` to `client`.
+- [ ] Remove HMCL, JavaFX, and Fabric classes shaded into the business jar and switch those dependencies to `compileOnly`.
+- [ ] Start once on each of the 3.14, 3.15, 3.16, and 3.17 lines, confirming there is no `was not found`, `NoSuchMethodError`, or `frozen, ignoring`.
+- [ ] Run an uninstall test: after deleting the business jar the launcher still starts and the registry count drops back.
 
 ## 11. Troubleshooting
 
@@ -154,6 +446,23 @@ When moving a mod from direct HMCL internals:
 | Duplicate mod ID | Same jar in two locations | Remove duplicates |
 | Launch arguments ignored | Launch API not installed | Add Launch API |
 | Modpack import fails | Modpack API version mismatch | Align versions |
+
+### 11.1 Ten-row exact-error reference
+
+Fabric quotes below come from the English message bundle; FLF's own log lines are Chinese in the current source and are translated here. Angle-bracket placeholders stand for actual values.
+
+| Symptom (message as printed) | Meaning | Action |
+|---|---|---|
+| `Example Mod 1.0.0 requires version 2.2.2.17 or later of flf-api, which is missing!` | Core missing | Add `flf-api-2.2.2.17.jar`; do not add a domain jar alone |
+| `Example Mod 1.0.0 requires version 2.4.2.17 or later of flf-ui-api, but only the wrong version is present: 2.4.2.16!` | Last two segments cross lines | Replace the whole set with one batch |
+| `Incompatible mods found!` with `Mod resolution failed` | Fabric resolution failed | Read the dependency listed under "More details" |
+| `@Mixin target ... was not found` | Target class absent on that HMCL line | Use a matching batch or disable the business mod |
+| `NoSuchMethodError: '... org.jackhuang.hmcl...'` | Compiled against a different HMCL than the one running | Rebuild with the build for that line |
+| `ClassNotFoundException: org.jackhuang.hmcl...` | HMCL classes shaded into the business jar | Keep it thin and use `compileOnly` |
+| `NoClassDefFoundError: javafx/...` | JavaFX not registered | Start through normal FLFHMCL; never hand-assemble `java -cp` |
+| `Registry flf:launch_strategies is frozen; cannot register mymod:demo (register in the mod's onInitialize)` | Registration after freeze | Move registration into `onInitialize` or upgrade the mod |
+| `Unregistered sidebar category: my-category (call registerCategory first)` | Wrong registration order | Register the category before buttons or page buttons |
+| `HMCLGameProvider: duplicate mod id detected, skipping: flf-api` | Two copies of one ID | Delete the old jar and check the instance directory |
 
 > 📷 Suggested image: FLF API core and submodules arranged as a matched set in a modpack directory. (image pending)
 

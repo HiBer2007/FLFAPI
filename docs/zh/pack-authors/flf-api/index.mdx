@@ -36,6 +36,45 @@ FLF API 不是“用户自己会装”的东西。整合包一旦包含依赖 FL
 
 选择原则：**只装实际用到的领域模块**。多装不会自动增加功能，只会扩大版本冲突面。
 
+### 2.1 精确模块表
+
+上一张表回答“要不要装”，下表回答“装哪个文件、版本怎么写”。
+
+| 模块 | mod id | jar 文件名 | 四段版本 | 直接依赖 | 选它的条件 |
+|---|---|---|---|---|---|
+| 核心 | `flf-api` | `flf-api-2.2.2.17.jar` | 2.2.2.17 | `fabricloader` ≥0.16.0 | 事件、注册表、任务、游戏模型 |
+| UI | `flf-ui-api` | `flf-ui-api-2.4.2.17.jar` | 2.4.2.17 | `flf-api`、`fabricloader` | 侧栏、页面、设置分组、页面钩子 |
+| Account | `flf-api-account` | `flf-api-account-1.0.2.17.jar` | 1.0.2.17 | `flf-api` | 账户类型、登录方式 |
+| Download | `flf-api-download` | `flf-api-download-1.0.2.17.jar` | 1.0.2.17 | `flf-api` | 下载源、候选顺序追加 |
+| Launch | `flf-api-launch` | `flf-api-launch-1.2.2.17.jar` | 1.2.2.17 | `flf-api` | 接管启动、注入环境变量或 JVM 参数 |
+| Modpack | `flf-api-modpack` | `flf-api-modpack-1.1.2.17.jar` | 1.1.2.17 | `flf-api` | 整合包类型、清单自动识别 |
+| Task | 核心内 | 无独立 jar | 2.2.2.17 | — | 长任务进度与取消，随核心提供 |
+
+三条硬规则：
+
+- 六个 jar 的后两段必须相同。`2.17` 读作“FLFHMCL 2 代、HMCL 3.17 线”；同一次安装里前两段可以不同，`2.2.2.17` 与 `1.0.2.17` 并存是正常的。
+- `flf-test-1.0.2.17.jar` 与 `flf-test-two-1.0.2.17.jar` 是开发期测试模组，不属于发布集，不要放进整合包。
+- 缺核心时 Fabric 在依赖解析阶段就失败；缺领域模块、且业务模组没有声明该依赖时，启动器仍能启动，只是对应功能不存在。
+
+### 2.2 依赖关系
+
+```mermaid
+graph TD
+  Agent["FLFHMCL Agent 2.1.8"] --> Loader["Fabric Loader 0.19.3"]
+  Core["flf-api 2.2.2.17 核心"] --> Loader
+  UI["flf-ui-api 2.4.2.17"] --> Core
+  Account["flf-api-account 1.0.2.17"] --> Core
+  Download["flf-api-download 1.0.2.17"] --> Core
+  Launch["flf-api-launch 1.2.2.17"] --> Core
+  Modpack["flf-api-modpack 1.1.2.17"] --> Core
+  Business["业务模组"] --> Core
+  Business --> UI
+  Business --> Launch
+  Business --> Modpack
+```
+
+箭头表示“运行时必须同时存在”，不是把对方打进自己的 jar。UI、Account、Download、Launch、Modpack 都只依赖核心，彼此之间没有依赖；业务模组按需连到它用到的领域模块，用不到的就不要装。
+
 ## 三、版本矩阵
 
 FLF API 使用四段版本：
@@ -57,6 +96,19 @@ flf-api-download-1.0.2.17.jar
 
 不要把 3.16 变体的核心与 3.17 变体的 UI API 混用。升级 HMCL 大版本时，先确认 FLF API 已有对应变体，再升级整合包。
 
+### 3.1 各 HMCL 线对应的构建
+
+| HMCL 版本 | 核心构建 | 后两段 | 状态 | 整合包动作 |
+|---|---|---|---|---|
+| 3.14.x | 1.2.2.14 | `.2.14` | 可用 | 整套用 `.2.14`，旧命名 `1.2.0-hmcl3.14` |
+| 3.15.x | 1.2.2.15 | `.2.15` | 可用 | 整套用 `.2.15`，旧命名 `1.2.0-hmcl3.15` |
+| 3.16.x | 1.2.2.16 | `.2.16` | 可用 | 整套用 `.2.16`，旧命名 `1.2.0-hmcl3.16` |
+| 3.17.x（含 3.17.2） | 2.2.2.17 | `.2.17` | 当前 | 本文示例；不要用 3.16 批次顶替 |
+| 3.13 及更早 | 无匹配构建 | — | 不可用 | 受 HMCL 自身 JDK / JavaFX 限制 |
+| HMCL 2.x | 不适用 | — | 不可用 | legacy provider 使用 Swing，不初始化 JavaFX 模组 |
+
+读表顺序：先按用户实际使用的 HMCL 线确定后两段，再在同一批次里取各模块。`1.2.2.16` 的核心配 `.2.17` 的 UI 属于跨线混装，典型结果是 `@Mixin target ... was not found` 或 `NoSuchMethodError`。3.17 线以 3.17.2 为当前编译目标，3.17.0.364 也做过启动验证。
+
 ## 四、fabric.mod.json 依赖
 
 业务模组必须声明它真正使用的模块。示例：
@@ -72,6 +124,91 @@ flf-api-download-1.0.2.17.jar
 ```
 
 只使用核心时不要写 UI 依赖；只在客户端注入界面时不要声明服务端必需。依赖版本应写“最低可用版本”，而不是写死某一个小版本，给整合包作者升级空间。
+
+### 4.1 四类完整示例
+
+下面四份都是业务模组自己的 `fabric.mod.json`，字段可直接照抄。`"version": "${version}"` 由 Gradle 在打包时展开；检查成品 jar 时看到的是展开后的四段号，属正常现象。
+
+只用核心：
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "pack-core-demo",
+  "version": "${version}",
+  "name": "Pack Core Demo",
+  "environment": "client",
+  "entrypoints": {
+    "main": ["com.example.packcore.CoreDemo"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "flf-api": ">=2.2.2.17"
+  }
+}
+```
+
+用到 UI：
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "pack-ui-demo",
+  "version": "${version}",
+  "name": "Pack UI Demo",
+  "environment": "client",
+  "entrypoints": {
+    "main": ["com.example.packui.UiDemo"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "flf-api": ">=2.2.2.17",
+    "flf-ui-api": ">=2.4.2.17"
+  }
+}
+```
+
+用到 Launch：
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "pack-launch-demo",
+  "version": "${version}",
+  "name": "Pack Launch Demo",
+  "environment": "client",
+  "entrypoints": {
+    "main": ["com.example.packlaunch.LaunchDemo"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "flf-api": ">=2.2.2.17",
+    "flf-api-launch": ">=1.2.2.17"
+  }
+}
+```
+
+用到 Modpack：
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "pack-modpack-demo",
+  "version": "${version}",
+  "name": "Pack Modpack Demo",
+  "environment": "client",
+  "entrypoints": {
+    "main": ["com.example.packmodpack.ModpackDemo"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "flf-api": ">=2.2.2.17",
+    "flf-api-modpack": ">=1.1.2.17"
+  }
+}
+```
+
+四份示例都没有声明 `hmcl`，因为 FLF API 的目标就是把 HMCL 内部类型挡在业务模组之外。只有业务模组直接 `import org.jackhuang.hmcl.*` 时才补 `"hmcl": ">=3.17"`，并把它视为“只在该 HMCL 线可用”的硬约束。
 
 ## 五、打包结构
 
@@ -94,6 +231,42 @@ mods/
 - 没有测试模组；
 - 版本与 `fabric.mod.json` 声明一致。
 
+### 5.1 发布前检查清单
+
+平台 jar 与业务 jar 都放在启动器工作目录，而不是游戏实例的 `.minecraft/mods`：
+
+```text
+<启动器工作目录>/
+├─ runtime/agents/FLFHMCL-2.1.8.jar
+└─ mods/
+   ├─ flf-api-2.2.2.17.jar
+   ├─ flf-ui-api-2.4.2.17.jar
+   ├─ flf-api-launch-1.2.2.17.jar
+   ├─ flf-api-modpack-1.1.2.17.jar
+   └─ my-business-mod-1.0.0.jar
+```
+
+逐项打勾：
+
+- [ ] agent 存在且版本不低于 2.1.6；没有 agent 时日志里不会出现任何 `[FLF]` 行。
+- [ ] 六个平台 jar 后两段一致，且与本机 HMCL 线匹配。
+- [ ] 每个 mod id 只有一份，`mods/` 里没有旧版本残留，例如 `flf-api-2.1.2.17.jar` 与 `flf-api-2.2.2.17.jar` 并存。
+- [ ] 没有 `-sources`、`-javadoc`、`-dev` 分类的 jar；`installMods` 也会主动排除它们。
+- [ ] 没有把 API 类、HMCL 类或 JavaFX 类打进业务 jar，业务 jar 是瘦包。
+- [ ] 没有 `flf-test-*.jar`、`flf-test-two-*.jar`，它们只用于开发验证。
+- [ ] 解压任一 jar，`fabric.mod.json` 的 `version` 与文件名一致，`depends` 的最小版本不高于实际放入的 jar。
+- [ ] 没有把同一批 jar 同时投放到启动器 `mods/` 与实例 `.minecraft/mods`。
+
+升级时整目录替换，不要逐文件覆盖：先移走所有旧 jar，再放入新批次。只换核心或只换 UI 是跨线混装的高发场景，日志里的版本号能直接看出有没有换全。
+
+### 5.2 重复与测试模组排除
+
+- Fabric Loader 在发现阶段就拒绝同一 mod id 出现两份（`duplicate mod <id>`）；万一到了入口点阶段，agent 还会再查一次并记录 `HMCLGameProvider: 检测到重复 mod id，已跳过: <modId>`。
+- 重复的常见来源有三个：升级时只覆盖核心忘了删旧版；把同一个 jar 同时放进启动器 `mods/` 与实例 `.minecraft/mods`；把示例测试模组当业务模组打包。
+- 测试模组包含账户、整合包、启动策略、下载源的演示注册，放进整合包会污染注册表数量，用户还会看到无意义的侧栏与页面，必须排除。
+
+> 📷 配图建议：整合包 `mods/` 目录截图，六个平台 jar 与一个业务 jar，文件名与版本号清晰可读，目录里没有 `flf-test`。（待补图）
+
 ## 六、UI 与语言
 
 UI API 允许模组注册侧栏分类、页面、设置分组。整合包作者需要：
@@ -102,6 +275,38 @@ UI API 允许模组注册侧栏分类、页面、设置分组。整合包作者�
 - 不覆盖 HMCL 原生页面；
 - 设置项有默认值，用户不配置也能启动；
 - 卸载模组后不留下无法解析的配置。
+
+### 6.1 设置区接入示例
+
+业务模组往设置页追加分组只需要一个调用，签名为 `registerSettingsSection(SettingsArea area, String title, Supplier<? extends Node> content)`。`SettingsArea` 是 `FLFHMCLUIApi` 的内部枚举，导入时不能漏掉外部类：
+
+```java
+import com.hibernet.flfmod.uiapi.FLFComponents;
+import com.hibernet.flfmod.uiapi.FLFHMCLUIApi;
+import com.hibernet.flfmod.uiapi.FLFHMCLUIApi.SettingsArea;
+
+public final class PackSettings {
+    public static void register() {
+        FLFHMCLUIApi api = FLFHMCLUIApi.instance();
+        api.registerSettingsSection(SettingsArea.GAME, "pack.settings.title",
+                () -> FLFComponents.card(
+                        FLFComponents.label("推荐内存：4096 MB"),
+                        FLFComponents.button("应用推荐参数", PackSettings::apply)));
+    }
+
+    private static void apply() {
+        // 写入本模组自己的配置，不要改 HMCL 原生设置项
+    }
+}
+```
+
+- 分组只追加在页面末尾，不会插进 HMCL 原生分组中间；`GAME` 同时覆盖全局预设与单实例设置。
+- 传 `Supplier` 时页面每次创建都会调用一次，适合带状态的控件；直接传 `Node` 会复用同一个实例。
+- 标题写 i18n key 时会尝试翻译，找不到 key 就显示原文。
+- 同一个标题可以登记多次，内容会依次追加；注册后没有移除接口，卸载模组后该分组随模组一起消失。
+- 验证方式：打开“设置 → 通用”或游戏设置，滚到最下方；开发期装了 `flf-test` 时，`-Dflf.test.openSettings=true` 会在启动后立即构建设置页。
+
+> 📷 配图建议：“设置 → 通用”页面最下方，业务模组追加的分组标题与卡片内容。（待补图）
 
 ## 七、启动环境注入
 
@@ -112,6 +317,55 @@ Launch API 的 `LauncherProvider` 可以在启动前注入环境变量和 JVM �
 - 不要把账户令牌写入 JVM 参数或日志；
 - 测试取消启动时是否清理临时文件。
 
+### 7.1 LauncherProvider 注入示例
+
+接口的四个方法签名固定：`String name()`、`boolean handles(LaunchContext context)`、`Object launch(LaunchContext context) throws Exception`、`void inject(LaunchEnvironment environment) throws Exception`。只做注入的提供者把 `handles` 返回 `false`：
+
+```java
+import com.hibernet.flfmod.api.launch.LaunchContext;
+import com.hibernet.flfmod.api.launch.LaunchEnvironment;
+import com.hibernet.flfmod.api.launch.LaunchStrategies;
+import com.hibernet.flfmod.api.launch.LauncherProvider;
+
+public final class PackLaunchProvider implements LauncherProvider {
+
+    @Override
+    public String name() {
+        return "pack-env";                  // 注册为 <modId>:pack-env，只允许 [a-z0-9_.-]
+    }
+
+    @Override
+    public boolean handles(LaunchContext context) {
+        return false;                       // 不接管启动，只注入
+    }
+
+    @Override
+    public Object launch(LaunchContext context) throws Exception {
+        return context.launcher().launch(); // 接管时必须回退到 HMCL 默认启动
+    }
+
+    @Override
+    public void inject(LaunchEnvironment environment) {
+        environment.env("PACK_PROFILE", "balanced")
+                   .property("pack.profile", "balanced")
+                   .jvm("-XX:+UseG1GC");
+    }
+}
+```
+
+在 `ModInitializer#onInitialize` 里注册：
+
+```java
+LaunchStrategies.register(new PackLaunchProvider());
+```
+
+- `LaunchEnvironment` 提供 `env`/`environment()`、`property`/`systemProperties()`、`jvm`/`jvmArguments()`、`game`/`gameArguments()` 四组通道；`LaunchContext` 提供 `instanceId`、`instanceRoot`、`gameVersion`、`repository`、`launcher`。
+- 所有提供者的 `inject` 都会执行，即使另一个提供者已经接管启动；单个 `inject` 抛异常会被捕获，不阻塞启动。
+- `handles` 抛异常只影响该提供者自身，选择会继续。
+- 注册 id 由 `ModIds.current()` 加 `name()` 组成；`name()` 里写冒号或大写会抛 `IllegalArgumentException: 非法 id 路径`。
+- 环境变量统一用大写并在 Windows、Linux 上各测一次；路径一律从 `instanceRoot` 拼接，不要写死盘符。
+- 不要把账户令牌写进 `jvm()` 或 `env()`，它们会出现在进程命令行与日志里。
+
 ## 八、自定义整合包类型
 
 Modpack API 允许注册新的整合包格式。对整合包作者意味着：
@@ -120,6 +374,13 @@ Modpack API 允许注册新的整合包格式。对整合包作者意味着：
 - 安装上下文提供目标目录与进度；
 - 失败时必须回滚，不留下半个实例；
 - 版本字段要与 FLF API 四段版本兼容。
+
+### 8.1 自定义类型的交付约束
+
+- 整合包清单里的 `type` 必须与注册 id 一致；类型没注册时，HMCL 只会把文件当普通压缩包处理。
+- 安装上下文提供目标目录与进度，包里不要写死绝对路径，也不要假设目标目录一定在游戏目录下。
+- 安装失败必须回滚，不能留下半个实例；用户重试时应该从干净状态开始。
+- 导出整合包时不要把启动器 `mods/` 里的平台 jar 打进游戏实例，那会让接收方多出一套重复的 FLF API。
 
 ## 九、测试矩阵
 
@@ -134,6 +395,25 @@ Modpack API 允许注册新的整合包格式。对整合包作者意味着：
 | 覆盖升级 | 旧 jar 被替换，无重复 mod id |
 | 卸载业务模组 | 启动器仍能启动，无残留崩溃 |
 
+### 9.1 十行验收矩阵
+
+| # | 场景 | 配置 | 预期 | 判定证据 |
+|---|---|---|---|---|
+| 1 | 仅核心 | `flf-api` 加一个只用事件或任务的业务模组 | 进入主界面，注册表冻结 | `[FLF] flf-api 2.2.2.17 已就绪`、`注册表已冻结（0 个注册表）` |
+| 2 | 核心 + UI | 再加 `flf-ui-api` | 侧栏出现分类，设置页末尾出现分组 | `[FLF-UIApi] 侧栏注入完成: 1 个分类`、`[FLF] UI 就绪` |
+| 3 | 核心 + Launch | 再加 `flf-api-launch` | 启动命令出现注入的 `-D` 或环境变量 | 启动日志里的 java 命令行 |
+| 4 | 核心 + Modpack | 再加 `flf-api-modpack` | 自定义包类型可识别并安装 | `整合包自动识别成功` |
+| 5 | 缺核心 | 只放领域 jar | Fabric 依赖解析失败，进不了主界面 | `... 需要 flf-api 的 ...，但没有安装它！` |
+| 6 | 重复 jar | `mods/` 内有同 id 两份 | 只加载一份，明确跳过后者 | `duplicate mod flf-api` 或 `检测到重复 mod id，已跳过: <modId>` |
+| 7 | 版本错配 | 核心与 UI 后两段不同 | 启动失败或功能缺失 | `NoSuchMethodError` 或 `@Mixin target ... was not found` |
+| 8 | 跨线混用 | 3.16 批次放进 3.17 | 明确报告不兼容，无静默降级 | `有不兼容的模组！`、`Mod resolution failed` |
+| 9 | 覆盖升级 | 先装 `.2.16`，再覆盖为 `.2.17` | 旧 jar 被替换，无重复 id | `[FLF] flf-api 2.2.2.17 已就绪` |
+| 10 | 卸载业务模组 | 删除业务 jar 与配置 | 启动器正常启动，无残留崩溃 | 无 `ERROR` 行，侧栏无空分类 |
+
+每一行都要在目标 HMCL 线上各跑一次；3.14 到 3.16 用对应批次，不能用 3.17 批次代替。测试时记录三样东西：HMCL 版本、六个 jar 的完整文件名、日志里的 `[FLF] flf-api ... 已就绪` 行，回滚时按这三样还原。
+
+> 📷 配图建议：日志窗口截图，同时高亮 `flf-api ... 已就绪`、`注册表已冻结`、`UI 就绪`、`检测到重复 mod id` 四种行。（待补图）
+
 ## 十、迁移
 
 从直接依赖 HMCL 内部类的旧模组迁移时：
@@ -143,6 +423,19 @@ Modpack API 允许注册新的整合包格式。对整合包作者意味着：
 3. 用事件/注册表替代直接改 UI；
 4. 在 `fabric.mod.json` 声明模块依赖；
 5. 在 3.14–3.17 目标版本上分别启动验证。
+
+### 10.1 迁移检查清单
+
+- [ ] 用 `grep -R "org.jackhuang.hmcl" src/` 列出所有直接引用，逐个判断能否换成 FLF API 的稳定类型。
+- [ ] 事件改用 `LifecycleEvents`、`InstanceEvents`、`GameEvents`、`DownloadEvents` 的 `register`。
+- [ ] 注册逻辑改用 `AccountTypes`、`ModpackTypes`、`LaunchStrategies`、`DownloadSources`，不要直接改 HMCL 静态表。
+- [ ] 界面改用 `FLFHMCLUIApi` 的侧栏、页面、设置区，删除只为注入 UI 写的 `@Mixin`。
+- [ ] 长任务改用 `FLFTasks` 与 `TaskHandle`；`FLFTasks` 必须在 JavaFX 应用线程调用。
+- [ ] 不再引用 agent 内部类：`FLFAgent`、`HMCLGameProvider`、`HMCLVersionDetector`、`Log4jLogHandler`、`FLFLogger`、`PlatformUtils`。
+- [ ] `fabric.mod.json` 声明用到的模块，`environment` 写 `client`。
+- [ ] 删除打进业务 jar 的 HMCL、JavaFX、Fabric 类，依赖改为 `compileOnly`。
+- [ ] 在 3.14、3.15、3.16、3.17 四条线上各启动一次，确认没有 `was not found`、`NoSuchMethodError`、`已冻结，忽略`。
+- [ ] 做一次卸载测试：删掉业务 jar 后启动器仍能启动，注册表数量回落。
 
 ## 十一、故障排查
 
@@ -154,6 +447,23 @@ Modpack API 允许注册新的整合包格式。对整合包作者意味着：
 | 重复 mod id | 两个位置放了同一 jar | 删除重复 |
 | 启动参数无效 | Launch API 未装 | 加入 Launch API |
 | 整合包导入失败 | Modpack API 版本不匹配 | 对齐版本 |
+
+### 11.1 十行精确报错对照
+
+下表按简体中文界面抄录；Fabric 的解析消息随客户端语言变化，尖括号里的占位符表示实际值。
+
+| 现象（原文） | 含义 | 处理 |
+|---|---|---|
+| `示例模组 1.0.0 需要 flf-api 的 2.2.2.17 及以上版本，但没有安装它！` | 缺核心 | 补 `flf-api-2.2.2.17.jar`，不要只补领域 jar |
+| `示例模组 1.0.0 需要 flf-ui-api 的 2.4.2.17 及以上版本，但已经安装了的版本 2.4.2.16 不对！` | 后两段跨线 | 整套换成同一批次 |
+| `有不兼容的模组！` 与 `Mod resolution failed` | Fabric 解析失败 | 读上方“更多信息”列出的具体依赖 |
+| `@Mixin target ... was not found` | 目标类在该 HMCL 线不存在 | 换匹配批次，或禁用该业务模组 |
+| `NoSuchMethodError: '... org.jackhuang.hmcl...'` | 编译目标与运行 HMCL 不一致 | 用对应线的构建重新打包 |
+| `ClassNotFoundException: org.jackhuang.hmcl...` | 业务 jar 打进了 HMCL 类 | 瘦包，依赖改为 `compileOnly` |
+| `NoClassDefFoundError: javafx/...` | JavaFX 未注册 | 用正常的 FLFHMCL 启动，不要手动拼 `java -cp` |
+| `注册表 flf:launch_strategies 已冻结，不能再注册 mymod:demo（请在 mod 的 onInitialize 中注册）` | 冻结后注册 | 把注册移进 `onInitialize`，或升级该模组 |
+| `未注册的侧栏分类: my-category（请先调用 registerCategory）` | 注册顺序错 | 先注册分类，再注册按钮或页面按钮 |
+| `HMCLGameProvider: 检测到重复 mod id，已跳过: flf-api` | 同 id 两份 | 删旧 jar，确认没有同时在实例目录投放 |
 
 > 📷 配图建议：整合包模组目录中 FLF API 核心与子模块成套排列的截图。（待补图）
 

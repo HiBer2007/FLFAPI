@@ -226,3 +226,724 @@ public final class ExampleMod implements ModInitializer {
 - 重复注册同一 ID。
 
 > FLF API 是独立项目；NSum Bridge、SSO 等业务模组不在本文范围。
+
+## 十七、架构总览：模块、依赖与注册表归属
+
+前十六节按主题给概览，以下进入精确参考。凡与前文示意片段有出入之处，以本处的签名与语义为准；前文保持原样，已有链接与引用不受影响。
+
+```mermaid
+graph TD
+    MOD["业务 mod"] --> UI["flf-ui-api"]
+    MOD --> ACC["flf-api-account"]
+    MOD --> DLP["flf-api-download"]
+    MOD --> LCH["flf-api-launch"]
+    MOD --> MPK["flf-api-modpack"]
+    UI --> CORE["flf-api 核心"]
+    ACC --> CORE
+    DLP --> CORE
+    LCH --> CORE
+    MPK --> CORE
+    CORE --> ADAPTER["Mixin 适配层"]
+    ADAPTER --> HMCL["HMCL 3.14 至 3.17"]
+```
+
+模块清单（jar 名、mod id 与注册表命名空间三者在源码里一致）：
+
+| jar | 内容 | 直接依赖 |
+| --- | --- | --- |
+| `flf-api` | 事件、注册表、任务、游戏模型、对话框、启动配置读写 | `fabricloader` |
+| `flf-ui-api` | 侧栏、页面、设置分组、位置注入、数据提供器与执行器 | `flf-api` |
+| `flf-api-account` | 账户类型接口与账户表桥接 | `flf-api` |
+| `flf-api-download` | 下载源注册与候选组合 | `flf-api` |
+| `flf-api-launch` | 启动注入与启动接管 | `flf-api` |
+| `flf-api-modpack` | 整合包类型注册与安装 | `flf-api` |
+
+依赖方向只有一种：领域 jar 依赖核心，核心不依赖任何领域 jar，领域 jar 之间互不引用。业务 mod 只依赖自己真正用到的 jar；只加页面就只依赖 `flf-ui-api`。
+
+五个领域注册表分属各 jar：`flf:account_types`、`flf:modpack_providers`、`flf:launch_strategies`、`flf:download_providers`、`flf:ui_categories`。只装核心 jar 时注册表数为 0，六个 jar 全装时为 5；启动日志里的「注册表已冻结（N 个注册表）」就是它们；没装某个领域 jar 时，不要去等对应的注册表出现。
+
+> 📷 配图建议：模块与注册表分布图，在每个领域 jar 旁标注它拥有的注册表 id 与依赖方向箭头。（待补图）
+
+## 十八、生命周期：从 Fabric 入口到注册表冻结
+
+```mermaid
+sequenceDiagram
+    participant F as Fabric Loader
+    participant A as flf-api
+    participant M as 业务 mod
+    participant U as flf-ui-api
+    participant H as HMCL
+    F->>A: 执行 FLFApiModInitializer.onInitialize
+    A->>A: HmclEventBridge.install 安装下载事件桥
+    F->>M: 执行业务 ModInitializer.onInitialize
+    M->>M: 注册事件监听器与注册表条目
+    F->>A: 反射调用 FLFApi.onModsInitialized
+    A->>A: Registries.freezeAll 后广播 REGISTRIES_FROZEN
+    H->>A: RootPage 构造完成由 Mixin 通知
+    A->>A: FLFApi.onUiReady 广播 UI_READY
+    U->>H: 把侧栏、页面、设置分组挂进界面
+    A->>A: 退出前显式调用 FLFApi.onShutdown 广播 SHUTDOWN
+```
+
+阶段与允许的动作：
+
+| 阶段 | 时机 | 可注册 | 可广播 |
+| --- | --- | --- | --- |
+| 引导 | agent 的 `premain` 阶段 | 平台内建项 | 否 |
+| mod 初始化 | 各 mod 的 `onInitialize` 中，FX 线程 | 是 | 是 |
+| 冻结 | 全部入口点返回后，`Registries.freezeAll` | 否，抛异常 | 是 |
+| 界面就绪 | `RootPage` 构造完成 | 否 | 是 |
+| 运行期 | 用户操作期间 | 否 | 是 |
+| 退出 | 启动器结束前 | 否 | 是 |
+
+三个广播点的实现位置固定：`REGISTRIES_FROZEN` 由 `FLFApi.onModsInitialized()` 发出（agent 通过反射调用），`UI_READY` 由 `MixinRootPage` 在 `RootPage` 构造函数返回处发出，`SHUTDOWN` 由 `FLFApi.onShutdown()` 发出。冻结必须先于界面就绪，否则会出现“页面已经能打开、注册表却还在收条目”的半生效状态。
+
+注册窗口只有一段：从 mod 入口点开始到全部入口点返回。所有 UI、账户、下载源、启动策略、整合包类型都必须在窗口内登记；需要随 HMCL 状态变化的内容用事件或数据提供器表达，不要在 `UI_READY` 之后补注册。
+
+## 十九、事件：类型、阶段、取消与异步
+
+### 19.1 事件对象
+
+事件不是字符串主题，而是一个带类型的对象：监听器是函数式接口，事件是 `static final` 字段，触发只做一次数组遍历。
+
+| 成员 | 签名 | 说明 |
+| --- | --- | --- |
+| `register` | `void register(T listener)` | 按默认优先级注册 |
+| `register` | `EventHandle register(T listener, int priority)` | 指定优先级，数值越小越先执行 |
+| `register` | `EventHandle register(T listener, EventPhase phase)` | 阶段重载，等价于上一个 |
+| `invoker` | `T invoker()` | 聚合监听器，可缓存后反复触发 |
+| `hasListeners` | `boolean hasListeners()` | 是否有监听器 |
+
+自定义事件用 `FLFEvents` 工厂创建。低频事件用动态代理，高频事件用调用方提供的聚合函数，触发期零反射：
+
+```java
+public interface MyEvents {
+    FLFEvent<Opening> OPENING = FLFEvents.create(Opening.class);
+    FLFEvent<Progress> PROGRESS = FLFEvents.create(Progress.class, Progress::aggregate);
+
+    @FunctionalInterface
+    interface Opening {
+        EventResult onOpening(String instanceId);
+    }
+
+    @FunctionalInterface
+    interface Progress {
+        void onProgress(int percent);
+
+        static Progress aggregate(Progress[] listeners) {
+            return percent -> {
+                for (Progress listener : listeners) {
+                    listener.onProgress(percent);
+                }
+            };
+        }
+    }
+}
+
+EventHandle handle = MyEvents.OPENING.register(id -> EventResult.PASS, EventPhase.EARLY);
+handle.unregister();
+```
+
+### 19.2 阶段与顺序
+
+| 阶段 | 优先级 | 用途 |
+| --- | --- | --- |
+| `EventPhase.EARLY` | 0 | 修改参数、提前否决 |
+| `EventPhase.DEFAULT` | 1000 | 普通处理 |
+| `EventPhase.LATE` | 2000 | 观察结果、写日志 |
+
+监听器按优先级稳定排序，同优先级保持注册顺序；但这只是实现细节，业务代码应只依赖阶段，不要依赖两个同阶段监听器谁先谁后。注册与注销都会重建聚合监听器，因此运行期注册安全，但不要指望立即影响正在进行的那一次调用。
+
+### 19.3 取消语义
+
+| 返回值 | 含义 | 触发方行为 |
+| --- | --- | --- |
+| `PASS` | 不表态 | 继续后续监听器 |
+| `ALLOW` | 显式允许 | 记下允许，继续执行 |
+| `DENY` | 显式拒绝 | 立即停止后续监听器并取消操作 |
+
+只有监听器方法返回 `EventResult` 的事件才可取消；返回 `void` 的事件没有取消概念，抛异常会被捕获并记录、不会中止调用，所以需要否决时应当改用可取消事件。`DENY` 一旦出现就短路，后面的监听器不会再执行；没有 `DENY` 时，只要出现过 `ALLOW` 就返回 `ALLOW`，否则返回 `PASS`。实例重命名、删除、列表刷新这三类事件在桥接层把 `DENY` 写回为“操作失败”，因此监听器不要在 `DENY` 之后继续产生副作用，例如只删了一半的文件。
+
+### 19.4 异步规则
+
+- 回调在触发线程上同步执行，不会自动切到 JavaFX 线程，也不会自动排队到后台；
+- 监听器不得阻塞：下载速度采样是高频事件，只允许累加计数或丢弃样本；
+- 需要更新界面时自己 `Platform.runLater`，或把动作登记为 `UiExecutor`；
+- 耗时工作交给 `FLFTasks`，不要在监听器里直接跑安装或下载；
+- 单个监听器抛异常会被隔离并记录事件类型与监听器类名，不影响其它监听器，但也不要依赖这一点吞掉错误；
+- 监听器生命周期要可预测：注册拿到的 `EventHandle` 建议保存，在退出流程里 `unregister`。
+
+### 19.5 事件清单
+
+| 事件 | 监听器接口 | 时机 | 可取消 |
+| --- | --- | --- | --- |
+| `LifecycleEvents.REGISTRIES_FROZEN` | `Runnable` | 注册表冻结后 | 否 |
+| `LifecycleEvents.UI_READY` | `Runnable` | 主界面构造完成 | 否 |
+| `LifecycleEvents.SHUTDOWN` | `Runnable` | 退出前，需显式调用 `FLFApi.onShutdown()` | 否 |
+| `InstanceEvents.RENAMED` | `Rename` | 重命名实例前 | 是 |
+| `InstanceEvents.REMOVED` | `Remove` | 删除实例前 | 是 |
+| `InstanceEvents.LOADED` | `Loaded` | 单个实例加载完成 | 否 |
+| `InstanceEvents.REFRESHING` | `Refreshing` | 实例列表刷新前 | 是 |
+| `InstanceEvents.REFRESHED` | `Refreshed` | 实例列表刷新后 | 否 |
+| `GameEvents.JVM_LAUNCH_FAILED` | `JvmFailed` | JVM 启动失败 | 否 |
+| `GameEvents.PROCESS_EXITED_ABNORMALLY` | `AbnormalExit` | 进程异常退出 | 否 |
+| `GameEvents.PROCESS_STOPPED` | `Stopped` | 进程结束 | 否 |
+| `DownloadEvents.SPEED` | `Speed` | 下载速度采样 | 否 |
+| `UiEvents.PAGE_CREATED` | `PageCreated` | 页面实例创建完成，每个实例一次 | 否 |
+| `UiEvents.PAGE_NAVIGATED` | `PageNavigated` | 导航到页面 | 否 |
+
+## 二十、注册表 API：create、RegistryKey、track、register
+
+注册表是“初始化期可写、冻结后只读”的容器。创建、纳入统一冻结、写入三步都不能省：
+
+```java
+import com.hibernet.flfmod.api.registry.Identifier;
+import com.hibernet.flfmod.api.registry.Registries;
+import com.hibernet.flfmod.api.registry.Registry;
+import com.hibernet.flfmod.api.registry.RegistryKey;
+
+public final class MyExtensions {
+    private static final Registry<MyExtension> REGISTRY = Registries.track(
+            Registry.create(RegistryKey.of("mymod:extensions", MyExtension.class)));
+
+    private MyExtensions() {
+    }
+
+    public static MyExtension register(Identifier id, MyExtension extension) {
+        return REGISTRY.register(id, extension);
+    }
+
+    public static Optional<MyExtension> get(Identifier id) {
+        return REGISTRY.get(id);
+    }
+}
+
+// mod 初始化阶段
+MyExtensions.register(Identifier.of("mymod", "main"), new MainExtension());
+```
+
+| 方法 | 行为 |
+| --- | --- |
+| `Registry.create(RegistryKey)` | 创建注册表，此时尚未纳入统一冻结 |
+| `Registries.track(Registry)` | 纳入统一冻结范围，返回同一个实例 |
+| `register(Identifier, T)` | 写入；冻结后抛 `IllegalStateException`，重复 id 抛 `IllegalArgumentException` |
+| `tryRegister(Identifier, T)` | 同上但返回 `false`，不抛异常 |
+| `get(Identifier)` | 返回 `Optional`，缺失为空 |
+| `getOrThrow(Identifier)` | 缺失抛 `IllegalArgumentException` |
+| `entries()` / `size()` / `isFrozen()` | 只读快照、条目数、冻结状态 |
+| `freeze()` | 冻结；由 `Registries.freezeAll()` 统一调用 |
+
+常见异常原文（照抄源码便于搜索日志）：冻结后注册是「注册表 mymod:extensions 已冻结，不能再注册 mymod:main（请在 mod 的 onInitialize 中注册）」；重复 id 是「注册表 mymod:extensions 中已存在 id mymod:main」；命名空间不匹配是「注册 id 必须使用当前 mod 的命名空间」。命名空间校验的规则是“必须等于当前调用方 mod id”，而当前 mod id 由 agent 在入口点执行期间压入 `ModIds` 上下文得到。
+
+`Identifier` 的命名空间与路径都只允许小写字母、数字、下划线、点和短横线；`Identifier.parse` 在没有冒号时把命名空间默认为 `flf`，所以写 `flf:xxx` 与写 `xxx` 在解析上等价，但显式写法更利于搜索。
+
+领域注册表都提供便捷封装，内部是同一个 `Registry`：`AccountTypes.register`、`ModpackTypes.register`、`LaunchStrategies.register`、`DownloadSources.register`；UI 分类用 `FLFHMCLUIApi.registerCategory`，其命名空间自动取当前 mod。除账户类型使用 `id()` 自带的命名空间外，这些封装都会把 id 的命名空间补成当前 mod，因此业务代码通常不需要自己拼 id。
+
+## 二十一、Task API：submit、TaskHandle 与取消
+
+`FLFTasks` 是 HMCL 任务系统的唯一入口，任务面板、全局串行队列、后台恢复、任务列表都由它统一处理：
+
+```java
+// 必须在 JavaFX Application Thread 调用
+TaskHandle handle = FLFTasks.submit(
+        Task.runAsync("安装示例", () -> installSomething()),
+        "安装示例");
+
+handle.completion().whenComplete((success, error) -> {
+    if (Boolean.TRUE.equals(success)) {
+        FLFDialogs.info("安装", "已完成");
+    } else if (error != null) {
+        FLFDialogs.error("安装", String.valueOf(error.getMessage()));
+    }
+});
+
+// 用户点“取消”
+handle.cancel();
+```
+
+| 方法 | 说明 |
+| --- | --- |
+| `submit(Task, String)` | 提交并返回句柄；标题为 `null` 时用 `task.getName()` |
+| `submit(Task, String, TaskListener)` | 额外监听器在启动前安装，能与进度对话框的监听器共存 |
+| `runBlocking(Task, long, TimeUnit)` | 同步执行，超时抛 `TimeoutException`，失败抛 `IllegalStateException` |
+| `isCancelled` / `checkCancelled` / `cancellation` | 取消查询、取消即抛、取消信号 |
+| `tasks()` / `status()` / `statusProperty()` | 任务列表与聚合状态，仅 FX 线程 |
+| `openTaskList()` | 打开任务列表页 |
+| `isFxThread()` | 判断当前线程 |
+
+`TaskHandle` 的方法分成两类：可以在任意线程用的只有 `completion()`；`cancel`、`restore`、`title`、`isQueued`、`isRunningInBackground`、`hasPendingAction`、`pendingAction`、三个属性访问器与 `runOrDeferCompletionAction` 都涉及 JavaFX 控件，应在 FX 线程调用。`pane()` 暴露底层对话框，只在前述能力不够时使用。
+
+版本分支由 `FLFTasks` 自己处理：3.17 手工创建 `TaskExecutorDialogPane` 再启动全局 `TaskManager`；3.14–3.16 走反射调用 `Controllers.taskDialog`。业务代码不用判断版本，但要知道 3.14–3.16 没有任务列表，`tasks()` 与状态指示在那两个版本上没有实际语义。
+
+取消的正确姿势是“每阶段检查 + 清理”：在安装器的阶段之间调用 `FLFTasks.checkCancelled(task)`，被取消时删除临时目录、关闭文件句柄，再让异常向上抛出；不要把 `CancellationException` 包装成“安装失败”弹窗，取消是用户的正常操作。
+
+## 二十二、游戏模型：稳定视图与安装器
+
+| 类 | 方法 | 说明 |
+| --- | --- | --- |
+| `FLFGames` | `wrap(GameRepository)` | 把 HMCL 仓库包成稳定视图 |
+| `FLFGames` | `wrap(GameInstance)` | 把 HMCL 实例包成稳定视图 |
+| `FLFGames` | `installer()` | 取安装器单例 |
+| `FLFGameInstance` | `id()` / `root()` / `gameVersion()` / `repository()` | 实例只读信息 |
+| `FLFGameRepository` | `instanceRoot(id)` / `hasInstance(id)` / `instance(id)` | 查询；`instance` 取不到时返回 `null` |
+| `FLFGameInstaller` | `ensure(repository, id, spec)` | 安装或切换版本与加载器 |
+| `FLFGameInstaller` | `normalizeLoader(loader)` | 把别名归一成 HMCL 组件 id |
+| `FLFGameInstallSpec` | `gameVersion()` / `loader()` / `loaderVersion()` | 安装三元组 |
+
+```java
+FLFGameRepository repository = FLFGames.wrap(hmclRepository);
+boolean done = FLFGames.installer().ensure(repository, "1.20.1-fabric",
+        new FLFGameInstallSpec("1.20.1", "fabric-loader", "0.16.10"));
+```
+
+`ensure` 会先检查实例目录里是否已有同名版本 JSON，有则把整个目录移动到同级备份目录，再调用 HMCL 的依赖管理器构建版本；成功时删除备份，失败时删掉半成品并移回备份，所以失败不会留下“装了一半”的实例。加载器别名归一支持 fabric、quilt、forge、neoforge、optifine、liteloader，传入未知别名会抛 `IOException`。
+
+业务 mod 不应持有 `org.jackhuang.hmcl.game.GameInstance`：它是 3.17 才有的类型，3.15 与 3.16 用的是 `Version`。需要实例信息时从事件记录或 `FLFGameInstance` 拿；需要 HMCL 私有状态时用 UI 位置 ID 或事件，不要反射读字段。
+
+## 二十三、账户 API：注册、存储与反查
+
+账户类型只需实现四个方法，注册后 HMCL 的新建账户弹窗、`accounts.json` 读写、启动时反查工厂都会自动接纳：
+
+```java
+public final class MyAccountType implements AccountType<MyAccount> {
+    @Override
+    public Identifier id() {
+        return Identifier.of("mymod", "custom");
+    }
+
+    @Override
+    public String displayName() {
+        return "我的账户";
+    }
+
+    @Override
+    public AccountFactory<MyAccount> factory() {
+        return MyAccountFactory.INSTANCE;
+    }
+
+    @Override
+    public Class<MyAccount> accountClass() {
+        return MyAccount.class;
+    }
+}
+
+// onInitialize
+AccountTypes.register(new MyAccountType());
+```
+
+存储格式由 HMCL 决定，`type` 字段就是注册时的 `id().toString()`：
+
+```json
+{
+  "type": "mymod:custom",
+  "accountID": "account-00000000-0000-0000-0000-000000000000",
+  "profileName": "player"
+}
+```
+
+桥接层做四件事：把 `Accounts.FACTORIES` 换成“内建 + 注册表”的实时视图，把 `type2factory` 与 `factory2type` 换成实时映射，在 `getAccountFactory(Account)` 处按 `accountClass().isInstance` 反查，在 `getLocalizedLoginTypeName` 处返回 `displayName()`。因此 mod 不用写 `MixinAccounts`，旧式直接改静态表的 mod 也仍然可用。
+
+| 要求 | 做法 |
+| --- | --- |
+| 注册时机 | 在 `onInitialize` 中注册，冻结后被拒 |
+| 命名空间 | `id()` 的命名空间必须等于注册方 mod id |
+| 存储目录 | 用 API 与 HMCL 提供的存储，不自己找路径 |
+| 敏感数据 | 令牌放 `writePrivateData`，日志里永不出现密码与令牌 |
+| 刷新与登出 | 必须可重入，重复点击不应产生第二个登录流程 |
+| 网络失败 | 映射成明确状态与提示，不静默吞掉 |
+
+## 二十四、下载 API：组合与优先级
+
+```java
+public final class MyDownloadProviderFactory implements DownloadProviderFactory {
+    @Override
+    public String name() {
+        return "my-mirror";
+    }
+
+    @Override
+    public DownloadProvider create() {
+        return new DownloadProvider();
+    }
+
+    @Override
+    public int priority() {
+        return 100;
+    }
+
+    @Override
+    public boolean supports(DownloadSource source) {
+        return source == DownloadSource.DEFAULT;
+    }
+}
+
+// onInitialize
+DownloadSources.register(new MyDownloadProviderFactory());
+```
+
+组合发生在 HMCL 取下载源时：`MixinDownloadProviders` 在 `getDownloadProvider` 返回处调用 `DownloadSources.compose`，把原生 Provider 作为主源、注册的源作为附加源包装成组合 Provider。组合 Provider 只合并“候选列表”这一类方法：版本列表、加载器元数据、Forge/NeoForge/Cleanroom 版本、资源对象、下载候选与版本列表候选，原生候选始终排在附加候选之前。主源的版本列表、缓存仓库与镜像设置原样透传，附加源不接管这些能力。
+
+`supports(DownloadSource)` 决定是否参与组合：`compose` 只考虑声明支持 `DownloadSource.DEFAULT` 的工厂；若走旧的候选列表入口 `candidates(source, baseline)`，则按传入策略逐个判断，并按 `priority` 升序追加到基线之后。
+
+| 规则 | 说明 |
+| --- | --- |
+| 不阻塞界面线程 | `create` 只构造对象，网络请求留给 HMCL 的下载任务 |
+| 失败回退 | 附加源抛异常时记录日志并回退到原生源，不影响启动 |
+| 断点与取消 | 由 HMCL 的下载任务负责，业务侧不重复实现 |
+| 优先级 | 数值越小越靠前，但永远在主源之后 |
+
+## 二十五、启动 API：LauncherProvider 与 LaunchEnvironment
+
+接口的四个方法都必须实现，`inject` 是唯一必需的能力（只做环境注入的提供者也要实现它）：
+
+```java
+public interface LauncherProvider {
+    String name();
+
+    boolean handles(LaunchContext context);
+
+    Object launch(LaunchContext context) throws Exception;
+
+    void inject(LaunchEnvironment environment) throws Exception;
+}
+```
+
+只做注入、不接管启动的提供者，`handles` 返回 `false`，`launch` 原样交回默认逻辑：
+
+```java
+public final class MyEnvProvider implements LauncherProvider {
+    @Override
+    public String name() {
+        return "my-env";
+    }
+
+    @Override
+    public boolean handles(LaunchContext context) {
+        return false;
+    }
+
+    @Override
+    public Object launch(LaunchContext context) throws Exception {
+        return context.launcher().launch();
+    }
+
+    @Override
+    public void inject(LaunchEnvironment environment) {
+        environment.env("MY_FLAG", "1")
+                .property("my.option", "true")
+                .jvm("-XX:+UseG1GC")
+                .game("--demo");
+    }
+}
+
+// onInitialize
+LaunchStrategies.register(new MyEnvProvider());
+```
+
+`LaunchEnvironment` 的写方法都返回自身，可以链式调用；读取用同名但无参的访问器：
+
+| 方法 | 写入位置 | 最终出现在 |
+| --- | --- | --- |
+| `env(name, value)` | 环境变量表 | 进程环境变量 |
+| `property(name, value)` | 系统属性表 | JVM 参数 `-Dname=value` |
+| `jvm(argument)` | JVM 参数列表 | JVM 参数 |
+| `game(argument)` | 游戏参数列表 | 游戏命令行 |
+
+`LaunchContext` 是一个 record，字段为 `instanceId`、`instanceRoot`、`gameVersion`、`repository`、`launcher`、`authInfo`、`launchOptions`。它刻意不含 HMCL 的 `GameInstance` 或 `Version`：上下文由 `LaunchContexts.from` 用反射从 `Launcher` 的 `instance`、`authInfo`、`options` 字段与实例的 `getId`、`getVersion`、`getRepository` 读取，两条版本线的差异被吸收在这里。
+
+接管启动的提供者要实现全部四个方法，按实例判断是否接管，并在内部调用交回默认逻辑，避免死循环：
+
+```java
+public final class MyStrategy implements LaunchStrategy {
+    @Override
+    public String name() {
+        return "my-strategy";
+    }
+
+    @Override
+    public boolean handles(LaunchContext context) {
+        return "dev".equals(context.instanceId());
+    }
+
+    @Override
+    public Object launch(LaunchContext context) throws Exception {
+        return context.launcher().launch();
+    }
+
+    @Override
+    public void inject(LaunchEnvironment environment) {
+    }
+}
+```
+
+桥接点在 `DefaultLauncher` 上：`launch` 的入口处按注册顺序选择第一个 `handles` 为真的提供者并调用它的 `launch`，同时用线程本地标记防止策略内部再次进入注入；`getEnvVars` 返回处合并环境变量，`appendJvmArgs` 返回处追加 `-D` 属性与 JVM 参数。注入对所有提供者执行，而不是只对接管者执行；单个提供者抛异常会被忽略，不阻塞启动。
+
+| 规则 | 说明 |
+| --- | --- |
+| 只追加 | 不改动 HMCL 已生成的其他参数；同名环境变量以提供者写入的值覆盖，所以不要重复原生键名 |
+| 不注入敏感信息 | 令牌、密码、设备标识都不进环境变量与 JVM 参数 |
+| 判断适用性 | `handles` 里只做轻量判断，不要读磁盘或发网络请求 |
+| 取消 | 启动被取消后不再继续注入，也不要重复调用 `launch` |
+
+## 二十六、整合包 API：Provider、安装上下文与回滚
+
+```java
+public final class MyModpackProvider implements FLFModpackProvider {
+    @Override
+    public String name() {
+        return "mymod-zip";
+    }
+
+    @Override
+    public FLFModpack readManifest(FLFModpackArchive archive, Path file) {
+        try {
+            String text = archive.readText("mymod.json");
+            return text == null || text.isBlank() ? null : MyModpack.fromJson(text);
+        } catch (IOException notMine) {
+            return null;
+        }
+    }
+
+    @Override
+    public Object createCompletionTask(String instanceId, FLFGameRepository repository) {
+        return null;
+    }
+
+    @Override
+    public Object createUpdateTask(String instanceId, FLFGameRepository repository,
+                                   Path archive, FLFModpack modpack, Set<String> excludedFiles) {
+        return null;
+    }
+}
+```
+
+`readManifest` 返回 `null` 表示“不是我的类型”，HMCL 会继续尝试下一个提供者；返回实例则转换为 HMCL 的 `Modpack` 并带上本提供者。`createCompletionTask` 与 `createUpdateTask` 返回 HMCL 的 `Task`，不需要处理时返回 `null`。
+
+安装上下文是一个 record，字段固定为仓库、实例 id、实例目录、压缩包与排除文件集合：
+
+```java
+public final class MyModpack implements FLFModpack {
+    // name、author、version、gameVersion、description、manifest 按需实现
+
+    @Override
+    public void install(FLFModpackInstallContext context) throws Exception {
+        Path staging = context.instanceRoot().resolveSibling(context.instanceId() + ".staging");
+        // 先解包到 staging，校验通过后再替换，最后删除 staging
+    }
+}
+```
+
+安装任务由适配器创建，任务名形如「安装整合包 实例 id」。回滚责任在 `install` 内部：先写临时目录，成功后再替换正式目录，任何一步失败都删除临时目录并保留原实例；不要直接往实例目录里逐个解包，否则失败会留下半安装状态。
+
+| 约束 | 说明 |
+| --- | --- |
+| 清单版本 | 与四段版本策略保持一致，不引入独立语义化版本 |
+| 类型唯一 | 同一 `name()` 只能注册一次，重复注册抛异常 |
+| 排除文件 | 尊重上下文里的排除集合，不要强行覆盖 |
+| 进度 | 长任务通过 `FLFTasks` 或 HMCL 任务链上报，不自建进度窗口 |
+
+## 二十七、UI API：页面、按钮与设置分组
+
+```java
+FLFHMCLUIApi api = FLFHMCLUIApi.instance();
+
+api.registerCategory("mymod", "我的功能");
+
+api.registerPage("mymod:home", () -> new FLFPage("我的页面",
+        FLFComponents.column(
+                FLFComponents.title("由 mod 提供"),
+                FLFComponents.card(FLFComponents.label("这个页面没有写任何 Mixin")))));
+
+api.registerPageButton("mymod", "home-button", "打开页面", SVG.OPEN_IN_NEW, "mymod:home");
+
+api.registerSettingsSection(SettingsArea.LAUNCHER, "我的设置",
+        FLFComponents.card(FLFComponents.label("出现在启动器通用设置的末尾")));
+
+api.registerSettingsSection(SettingsArea.GAME, "我的设置",
+        FLFComponents.card(FLFComponents.label("同时覆盖全局预设与单实例设置")));
+```
+
+| 方法 | 约束 |
+| --- | --- |
+| `registerCategory(id, name)` | 分类 id 自动加当前 mod 命名空间；重复 id 返回已有分类 |
+| `registerButton(categoryId, id, title, action)` | 必须先有分类，否则抛 `IllegalArgumentException` |
+| `registerButton(categoryId, id, title, SVG, action)` | 用 HMCL 内置图标 |
+| `registerPageButton(categoryId, id, title, pageId)` | `pageId` 必须形如 `modid:path` |
+| `registerPage(pageId, Supplier)` | 每次打开调用一次工厂，不要返回同一个节点两次 |
+| `openPage(pageId)` | 未注册返回 `false`，已注册切到 FX 线程导航 |
+| `registerSettingsSection(area, title, content)` | 分组追加到页面末尾，不插进原有分组 |
+
+设置区只覆盖五个位置：`LAUNCHER`、`DOWNLOAD`、`ABOUT`、`HELP`、`GAME`。内容可以是节点，也可以是延迟创建的提供者；传普通节点时会自动包一层卡片，传 `ComponentList` 则直接使用。页面已经存在时，新登记的分组会立即补加到存活页面上，所以注册早于或晚于页面创建都不影响结果。
+
+其他页面用位置 ID 注入，位置 ID 是 UI API 的稳定标识，不依赖 HMCL 类名：
+
+```java
+Identifier page = UiLocations.SETTINGS_DOWNLOAD;
+api.onPage(page, node -> { /* 页面第一次出现时执行一次 */ });
+api.inject(page, UiLocations.SLOT_CONTENT, UiPlacement.BOTTOM,
+        FLFComponents.card(FLFComponents.label("追加到下载设置页")));
+
+api.registerDataProvider(page, ctx -> {
+    ctx.provide("threads", 8);
+    ctx.add(FLFComponents.label("当前并发：" + ctx.value("threads")));
+});
+api.registerExecutor(Identifier.of("mymod", "apply"), ctx -> saveThreads(ctx.value("threads")));
+```
+
+| 角色 | 时机 | 用途 |
+| --- | --- | --- |
+| `UiDataProvider` | 容器就绪后、钩子之前，每次页面创建 | 提供当前值并追加节点 |
+| `UiInitializer` | 页面第一次创建，仅一次 | 写入初始值，不覆盖用户修改 |
+| `UiExecutor` | 由按钮或命令显式触发 | 执行真实动作，与页面节点解耦 |
+
+所有注册方法都可以在任意线程调用，涉及界面的部分内部会切到 FX 线程；页面工厂、钩子、数据提供器、初始化器与执行器都在 FX 线程执行。容器解析会依次尝试滚动面板内容、`rootPane` 字段、居中区域与第一个纵向容器，暂时取不到时在 FX 队列里重试最多 80 个脉冲；登记了设置分组的页面重试上限更高。
+
+> 📷 配图建议：HMCL 侧栏中出现自定义分类与按钮、并打开由 mod 注册页面的截图，标注侧栏、页面标题与返回按钮。（待补图）
+
+## 二十八、适配与 Mixin 策略、HMCL 版本
+
+Mixin 只出现在适配层，且只做“把 HMCL 内部调用点接到 API”这一件事：
+
+| jar | Mixin | 目标 | 作用 |
+| --- | --- | --- | --- |
+| `flf-api` | `MixinRootPage` | `RootPage` 构造函数 | 广播界面就绪 |
+| `flf-api` | `MixinDefaultGameRepository` | `refresh`、`renameInstance`、`removeInstanceFromDisk` | 实例事件与取消 |
+| `flf-api` | `MixinUpdateChecker` | 更新检查入口 | 关闭内置更新检查 |
+| `flf-api-account` | `MixinAccounts` | 账户静态表与两个反查方法 | 实时视图与显示名 |
+| `flf-api-download` | `MixinDownloadProviders` | `getDownloadProvider` | 组合下载源 |
+| `flf-api-launch` | `MixinDefaultLauncher` | `launch`、`getEnvVars`、`appendJvmArgs` | 启动接管与注入 |
+| `flf-api-modpack` | `MixinModpackHelper` | `providers`、`getProviderByType`、`readModpackManifest` | 整合包类型与自动识别 |
+| `flf-ui-api` | 十二个页面 Mixin | 根页面、装饰页面、各设置页 | 侧栏、页面、设置分组 |
+
+策略上遵守四条：Mixin 配置固定 `remap = false`、`compatibilityLevel` 为 `JAVA_17`、`defaultRequire` 为 `1`；业务类永远不放进 mixin 包，否则会被当作 Mixin 扫描；能反射就不在编译期绑定，`FLFTasks`、`FLFDialogs`、`FLFComponents.title` 的两参数重载、`SettingsArea.GAME` 的类名匹配都是这个思路；目标类可能消失时把 `required` 降为 `false`，让注入失败只留下告警。
+
+HMCL 侧的主要断裂点在 3.17，适配层按版本分支处理：
+
+| 能力 | 3.14–3.16 | 3.17 |
+| --- | --- | --- |
+| 任务对话框 | 反射调用 `Controllers.taskDialog` | `TaskManager` 与 `TaskExecutorDialogPane` |
+| 下载源 | 候选列表追加 | 单个 Provider 组合 |
+| 实例事件 | HMCL 的 `EventBus` | 仓库入口注入 |
+| 主界面就绪 | `RootPage$Skin` | `RootPage` 构造函数 |
+| 游戏设置页 | `GameSettingsPage(Class)` | `GameSettingsPage(Class, ObservableValue)` |
+| 整合包清单 | `readManifest` 带字符集参数 | `readManifest` 不带字符集 |
+| 实例类型 | `Version` | `GameInstance` |
+
+编译目标是 3.17.2，运行时覆盖 3.14 至 3.17；测试环境里同时放了 3.16.4 与 3.17.2 两个 jar，切换版本用构建参数 `-PhmclVersion` 或 `-PhmclJar` 指定，不要手改依赖。比 3.14 更早的 3.4 至 3.13 需要按版本单独适配，HMCL 2.x 走旧式提供者且不初始化 JavaFX mod，这些版本文档另有说明。
+
+## 二十九、线程与 JavaFX 规则
+
+| 操作 | 线程 | 说明 |
+| --- | --- | --- |
+| 事件监听器 | 触发线程 | 不自动切 FX，也不自动异步 |
+| `FLFTasks.submit`、`tasks`、`status`、`openTaskList` | FX | 否则抛 `IllegalStateException` |
+| `TaskHandle.completion` | 任意 | 可以在后台线程等待结果 |
+| `TaskHandle.cancel` 与属性读取 | FX | 涉及 JavaFX 控件 |
+| 注册表读取 | 任意 | 方法级同步，快照可安全遍历 |
+| 注册表写入 | 初始化期 | 冻结后抛异常 |
+| UI API 注册方法 | 任意 | 内部自动切 FX |
+| 页面钩子、数据提供器、执行器 | FX | 由派发点保证 |
+| `FLFDialogs` 各方法 | 任意 | 内部切 FX |
+| `FLFGameInstaller.ensure` | 后台 | 内部同步执行任务，不要放 FX |
+
+界面更新只有一条铁律：JavaFX 节点只能在 FX 线程改。跨线程时用 `Platform.runLater` 或 UI API 的注册入口，不要在下载回调里直接 `setText`。退出时注销事件句柄、停止自建线程池、关闭文件句柄；后台线程用守护线程或显式停止，避免启动器退出后进程残留。
+
+## 三十、完整 hello mod 示例
+
+`fabric.mod.json` 声明依赖，版本用占位符由构建展开：
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "hello",
+  "version": "${version}",
+  "name": "Hello Mod",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.example.hello.HelloMod"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "flf-api": ">=2.0.0",
+    "flf-ui-api": ">=2.0.0"
+  }
+}
+```
+
+一个入口点里同时用到注册表、页面、事件与任务：
+
+```java
+package com.example.hello;
+
+public final class HelloMod implements ModInitializer {
+    public static final Registry<Greeter> GREETERS = Registries.track(
+            Registry.create(RegistryKey.of("hello:greeters", Greeter.class)));
+
+    @Override
+    public void onInitialize() {
+        GREETERS.register(Identifier.of("hello", "default"), name -> "Hello, " + name);
+
+        FLFHMCLUIApi api = FLFHMCLUIApi.instance();
+        api.registerCategory("hello", "Hello");
+        api.registerPage("hello:home", () -> new FLFPage("Hello",
+                FLFComponents.column(FLFComponents.label("来自 hello mod"))));
+        api.registerPageButton("hello", "home", "打开 Hello 页面", SVG.INFO, "hello:home");
+
+        LifecycleEvents.UI_READY.register(() -> FLFDialogs.info("Hello", "界面已就绪"));
+
+        InstanceEvents.REFRESHED.register(event -> Platform.runLater(() -> {
+            String title = GREETERS.get(Identifier.of("hello", "default"))
+                    .map(greeter -> greeter.greet("world"))
+                    .orElse("no greeter");
+            FLFTasks.submit(Task.runAsync("Hello 任务", () -> { }), title);
+        }));
+    }
+
+    @FunctionalInterface
+    public interface Greeter {
+        String greet(String name);
+    }
+}
+```
+
+验证顺序：构建产出 jar，放进启动器的 `mods` 目录，启动后依次看到核心就绪、注册表冻结、界面就绪与侧栏注入四行日志；侧栏出现「Hello」分类与「打开 Hello 页面」按钮；点击按钮进入自绘页面并可以返回；刷新实例列表时任务面板出现一个名为 Hello 的短任务。
+
+> 📷 配图建议：hello mod 启动后的日志片段与侧栏截图并排，标出四行就绪日志与新增分类。（待补图）
+
+## 三十一、测试矩阵
+
+| 场景 | 操作 | 期望 |
+| --- | --- | --- |
+| 编译 | `gradlew.bat buildAll` | 六个 jar 全部产出，无警告 |
+| 启动 3.17.2 | 放入全部 jar 后启动 | 主界面出现，四行就绪日志齐全 |
+| 启动 3.16.4 | 同上，切换测试环境 jar | 任务走旧对话框分支，其余能力正常 |
+| 缺依赖 | 只放业务 mod 不放 API | Fabric 在发现阶段拒绝加载 |
+| 冻结后注册 | 在界面就绪事件里注册 | 抛 `IllegalStateException` |
+| 重复 id | 同一 id 注册两次 | 抛 `IllegalArgumentException` |
+| 命名空间错误 | 用别人的命名空间注册 | 抛 `IllegalArgumentException` |
+| 页面 id 非法 | 页面 id 不带冒号 | 抛 `IllegalArgumentException` |
+| 设置分组 | 打开对应设置页 | 分组出现在页面末尾 |
+| 位置注入 | 注入下载设置页内容槽位 | 节点追加到内容区 |
+| 任务取消 | 提交后立即取消 | 完成信号为假，无残留文件 |
+| 启动注入 | 启动游戏并查看进程参数 | 出现自定义环境变量与 `-D` 属性 |
+| 下载组合 | 注册源后检查下载候选 | 原生候选在前，附加候选在后 |
+| 整合包识别 | 构造含自定义清单的压缩包 | 自动识别为该类型 |
+| 账户往返 | 写入元数据再读回 | 工厂反查成功，名字一致 |
+| 注销句柄 | 注销后再次触发事件 | 监听器不再执行 |
+
+回归时用 `scripts/run-testbed.ps1` 实跑一次；只跑编译不能覆盖注入点，Mixin 目标缺失只有在启动阶段才会暴露。
+
+## 三十二、十二个常见陷阱
+
+1. **界面就绪后才注册**：此时注册表已冻结，抛 `IllegalStateException`；把登记动作放回入口点。
+2. **业务类放进 mixin 包**：Mixin 扫描到非 Mixin 类会报错；业务代码放业务包，适配代码才放 mixin 包。
+3. **后台线程碰界面**：直接改节点或调用 `FLFTasks.submit` 抛异常；切回 FX 线程或用 UI API。
+4. **依赖监听器顺序**：同优先级只保证稳定排序，跨版本不承诺；只用阶段表达先后。
+5. **忽略取消**：取消后继续写文件会留下半成品；每阶段检查并清理临时文件。
+6. **直接 import HMCL 内部类**：跨版本编译通过、运行期抛 `NoSuchMethodError`；改用稳定接口。
+7. **重复注册同一 id**：抛异常导致后续注册全部中断；需要容错时用 `tryRegister`。
+8. **页面 id 不带命名空间**：抛异常；页面 id 必须写成 `modid:path` 且命名空间与调用方一致。
+9. **先建按钮后建分类**：`registerButton` 抛「未注册的侧栏分类」；顺序是分类在前。
+10. **在提供者里阻塞**：下载源、启动注入、监听器都不得做阻塞 I/O，否则卡住启动或界面。
+11. **覆盖原生参数或写入令牌**：启动注入只追加，敏感信息不进环境变量与 JVM 参数。
+12. **依赖退出事件自动触发**：`SHUTDOWN` 需要显式调用 `FLFApi.onShutdown()`，没有自动广播时清理不会执行。

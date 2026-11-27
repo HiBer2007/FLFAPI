@@ -134,3 +134,228 @@ Typical version-mismatch symptoms:
 - Checking version combinations: see the FLF API compatibility matrix.
 
 > FLF API is an independent project. This page does not cover NSum Bridge, SSO, or other external business mods; they are outside FLF API documentation.
+
+The sections above cover the minimum you need for daily use. The rest of this page expands each area in turn - modules, installation checks, visible features, versions, troubleshooting, FAQ, security, and terminology - for deployment, debugging, and bug reports.
+
+## 9. Module dependency graph and jar reference
+
+The six jars are not peers: there is one core plus five domain modules. Domain modules depend only on core and never on each other. The UI API depends on core as well, but it does not require Account or Download.
+
+```text
+FLFHMCL Agent  FLFHMCL-2.1.8.jar  (-javaagent)
+  └─ flf-api (core)
+       ├─ flf-ui-api
+       ├─ flf-api-account
+       ├─ flf-api-download
+       ├─ flf-api-launch
+       └─ flf-api-modpack
+business mods --depend on the modules they use--> one or more jars above
+```
+
+| Module | Mod ID | Jar file | Version | Direct dependencies | Contents |
+|---|---|---|---|---|---|
+| Core | `flf-api` | `flf-api-2.2.2.17.jar` | 2.2.2.17 | fabricloader >=0.16.0 | Event bus, registries and freezing, lifecycle, tasks, game models, download event bridge |
+| UI | `flf-ui-api` | `flf-ui-api-2.4.2.17.jar` | 2.4.2.17 | `flf-api`, fabricloader | Sidebar, custom pages, settings sections, location IDs and slots, data providers |
+| Account | `flf-api-account` | `flf-api-account-1.0.2.17.jar` | 1.0.2.17 | `flf-api` | Account type registration, account factory views, type lookup and display names |
+| Download | `flf-api-download` | `flf-api-download-1.0.2.17.jar` | 1.0.2.17 | `flf-api` | Download provider factories, composite downloads, candidate ordering |
+| Launch | `flf-api-launch` | `flf-api-launch-1.2.2.17.jar` | 1.2.2.17 | `flf-api` | Launch strategy takeover, environment variable and JVM argument injection |
+| Modpack | `flf-api-modpack` | `flf-api-modpack-1.1.2.17.jar` | 1.1.2.17 | `flf-api` | Modpack type registration, `ModpackHelper` bridge, automatic detection |
+| Task | Inside core | No separate jar | 2.2.2.17 | - | Task submission, cancellation checks, task list and status |
+
+Three points deserve attention:
+
+- **The last two parts must match.** Within one installation the first two parts may differ (`2.2.2.17` and `1.0.2.17`), but the last two must be identical. `.2.17` means FLFHMCL 2 and HMCL 3.17, and mixing `.2.16` with `.2.17` is the most common cause of a failed start.
+- **`flf-test` and `flf-test-two` are not part of a release.** They only validate the API during development and should not be installed by end users.
+- **The agent is not a FLF API module.** It starts HMCL through Fabric; without it, none of the jars above are loaded.
+
+> 📷 Suggested image: a screenshot of the `mods` directory with the six FLF API jars and one business mod jar side by side, file names and versions readable. (image pending)
+
+## 10. Installation and verification: steps and logs
+
+### 10.1 Prerequisites
+
+- HMCL 3.14-3.17, started through FLFHMCL (agent 2.1.6 and later use the direct Knot launch).
+- The launcher working directory is writable so logs and configuration can be created.
+- You know which jar batch you are installing: the last two version parts match.
+
+### 10.2 Steps
+
+1. **Check the agent**: `runtime/agents/FLFHMCL-2.1.8.jar` exists in the working directory. Without it HMCL may still start normally, but no `[FLF]` line appears in the log.
+2. **Place the jars**: put them in `mods/` under the **launcher working directory**. This is not the game instance's `.minecraft/mods`; jars in the wrong place are ignored.
+3. **Install the whole set**: core plus the domain modules you need. With only domain modules, Fabric fails during dependency resolution and never reaches the main window.
+4. **Start and read the log**: open the log window or console and search for `[FLF]`.
+5. **Check the order**: compare against the log below; when a line is missing, use the matching failure branch.
+
+A healthy log looks like this (the order is fixed; registration lines depend on the mods you installed):
+
+```text
+[FLF] HMCL download event bridge installed; instance/process events are provided by Mixin
+[FLF] flf-api 2.2.2.17 ready
+[FLF-UIApi] FLFHMCL UI API ready: com.hibernet.flfmod.uiapi.FLFHMCLUIApi@...
+[FLF] register flf:account_types -> mymod:demo
+[FLF] registry flf:account_types frozen (1 entry)
+[FLF] registries frozen (5 registries)
+[FLF] UI ready
+[FLF-UIApi] sidebar injected: 1 category
+```
+
+Log text is translated in this guide; the launcher prints these lines in its own UI language. Prefixes such as `[FLF]` and `[FLF-UIApi]`, mod IDs, and registry IDs are literal.
+
+- The first two lines mean core was loaded by Fabric and the download event bridge is installed.
+- The number in `registries frozen (5 registries)` equals the number of registries loaded: five when core, all domain modules, and UI are present, and zero with core alone.
+- `UI ready` and `sidebar injected` only appear after the main window is up, later than the freeze, which is normal.
+
+### 10.3 Failure branches
+
+| Symptom | Cause | Action |
+|---|---|---|
+| No `[FLF]` lines at all | Agent not loaded, or core missing from `mods/` | Check `runtime/agents/` and `fabric.addMods`; make sure the jar is not in `.minecraft/mods` |
+| Core lines present, no `[FLF-UIApi]` | Only core installed | Add `flf-ui-api-*.jar` |
+| Core present, no `registries frozen` | Agent and core versions do not match, so the freeze hook never ran | Use an agent and core from the same batch |
+| `registry ... is frozen, ignoring ...` appears | A mod registered after the freeze | Update that mod; disable it temporarily |
+| Launcher stops during Fabric dependency resolution | Only domain modules were installed | Add core, or reinstall the whole set |
+| Two jars with the same mod ID in `mods/` | Old and new versions coexist | Keep one copy and remove the other |
+
+### 10.4 Verification checklist
+
+- The main window opens and the sidebar shows the entries your mods registered.
+- **Settings -> General** ends with the "FLFHMCL Startup" group.
+- The log has no `NoClassDefFoundError`, `Mixin apply failed`, `is frozen, ignoring`, or `already exists` entries.
+- The number of frozen registries matches the number of installed modules.
+
+> 📷 Suggested image: a log window screenshot with `[FLF] flf-api ... ready`, `registries frozen`, `UI ready`, and `sidebar injected` highlighted. (image pending)
+
+## 11. Visible feature catalog
+
+FLF API ships no game features and creates no "FLF page" of its own. The table answers two questions: where to look after installing a mod, and what to check when nothing appears.
+
+| Area | Where to look | What you may see | Required module | Check first |
+|---|---|---|---|---|
+| Sidebar | Left side of the main window, appended after native entries | A mod's category title and icon buttons | `flf-ui-api` | Whether the mod registers a category; whether the UI jar is loaded |
+| Page | Opened from a sidebar button; backable and scrollable | Mod-drawn info or status pages | `flf-ui-api` | Whether the page ID uses `modId:path` |
+| Settings | Bottom of General settings; end of Game/instance settings, Download, About, Help | The FLFHMCL startup group; mod settings sections | `flf-ui-api` | Sections are appended last and may sit below native ones |
+| Accounts | Account list -> Add Account tabs; login type name | New login methods and third-party account types | `flf-api-account` | Whether the type is registered and has a display name |
+| Download | Download page and Settings -> Download source ordering | Appended download sources that fall back in order | `flf-api-download` | Whether a provider factory is registered and enabled |
+| Launch | Environment variables and JVM arguments at launch; launch log | Extra `-D` options, environment variables, wrappers | `flf-api-launch` | Whether the strategy handles the current instance |
+| Modpacks | Import/install modpack pages; export wizard | Custom modpack type detection and installation | `flf-api-modpack` | Whether the manifest can be read and the `type` is registered |
+| Tasks | Title bar task button (IDLE / PENDING / RUNNING), task list page | Progress and cancellation for long tasks | Core | Only HMCL 3.17 provides the global task list |
+
+With only core and the UI API installed, the one reliably visible change is **Settings -> General -> FLFHMCL Startup**. It contains the **Early loading language** and **Early loading window** drop-downs plus a **Save** button, writes `.flfhmcl/config/flfhmcl.json` in the working directory, and takes effect on the next launch. It is also the fastest way to confirm that the UI API works.
+
+Other conventions:
+
+- Sidebar entries and settings sections are always appended at the end; there is no API to insert at a position or remove them.
+- Page, button, and icon names belong to the mod that adds them, so use category titles to tell entries apart.
+- Location IDs such as `hmcl:settings.download` exist for mods to locate pages; they are not user-facing and normally appear only in logs and documentation.
+
+> 📷 Suggested image: a Settings -> General screenshot with an arrow pointing at the FLFHMCL Startup group at the bottom. (image pending)
+
+## 12. Version compatibility, upgrade, and rollback
+
+### 12.1 Reading the four-part version
+
+```text
+FLFAPI-major.FLFAPI-minor.FLFHMCL-major.HMCL-minor
+```
+
+Taking `2.2.2.17` as an example: `2.2` is the API's own compatibility version, `2` is the matching FLFHMCL major version, and `17` matches HMCL 3.17. Domain modules share the last two parts while the first two evolve independently, so `flf-api-2.2.2.17.jar` and `flf-ui-api-2.4.2.17.jar` in one installation are normal.
+
+Fabric compares version segments numerically: common constraints such as `flf-api >= 2.2.0` cover only the first two parts, while the last two help the launcher and users pick the right build.
+
+### 12.2 Compatibility table
+
+| HMCL version | Matching FLF API version | Status | Notes |
+|---|---|---|---|
+| 3.14.x | 1.2.2.14 | Supported | Former name `1.2.0-hmcl3.14` |
+| 3.15.x | 1.2.2.15 | Supported | Former name `1.2.0-hmcl3.15` |
+| 3.16.x | 1.2.2.16 | Supported | Former name `1.2.0-hmcl3.16`; the older `1.1` equals `1.1.2.16` |
+| 3.17.x (including 3.17.2) | 2.2.2.17 | Current | The version this page targets |
+| 3.13 and earlier | No matching build | Unsupported | Limited by HMCL's own JDK and JavaFX requirements |
+| HMCL 2.x | Not applicable | Unsupported | The legacy provider uses Swing and does not initialize JavaFX mods |
+
+### 12.3 Upgrade procedure
+
+1. Record the current versions from the jar file names and the `[FLF] flf-api ... ready` log line.
+2. Close the launcher and back up the whole `mods/` directory.
+3. Move away every old FLF API jar, core and domain modules alike, and confirm nothing is left behind.
+4. Copy in the complete new batch, start the launcher, and check the log as described in 10.2.
+5. Re-enable any business mods you had disabled, one at a time, checking the log after each.
+6. Remove the backup only after everything works.
+
+### 12.4 Rollback procedure
+
+1. Close the launcher.
+2. Delete the current FLF API jars first, then restore the backup directory wholesale so old and new versions never mix.
+3. Start the launcher and confirm the versions in the log are back to the old values.
+4. Check `mods/` for leftover `.disabled` files or stray new jars.
+5. Do not roll back core or the UI alone. Mixed versions usually load fine but end up with mismatched registry entries and missing UI entry points.
+
+### 12.5 Typical mismatch symptoms
+
+- Fabric reports a module with `requires version ... of mod 'flf-api', which is missing!` during dependency resolution.
+- Core and domain modules both load, but a feature never appears and fewer registries freeze than expected.
+- The log shows `Mixin apply failed` and points at an HMCL internal class, which means the jar is built for a different HMCL version.
+- A feature works in an old instance but not in a new one, usually because the new instance still contains an older submodule.
+
+## 13. Troubleshooting table
+
+| Symptom | Exact log or exception text | Cause | Action |
+|---|---|---|---|
+| Every mod feature breaks and the log shows a missing class | `java.lang.NoClassDefFoundError: com/hibernet/flfmod/api/...` | Core not loaded, or disabled by `fabric.debug.disableModIds` | Confirm the core jar is in `mods/` and check the launcher's disabled list |
+| Launcher stops during dependency resolution | `... requires version 2.2.0 or later of mod 'flf-api', which is missing!` | Only domain modules installed | Add core, or reinstall per 10.2 |
+| Sidebar has no mod entries | `[FLF-UIApi] sidebar injected: 0 categories` | No mod registered a category, or the UI jar is not loaded | Check the mod's category registration and the UI jar |
+| All domain features are missing, core features work | `[FLF] registries frozen (0 registries)` | Only core installed | Add the domain modules you need |
+| One mod's registration is skipped without a crash | `[FLF] registry flf:account_types is frozen, ignoring mymod:demo` | The mod registered after the freeze | Update the mod; disable it temporarily |
+| A mod throws while registering | `java.lang.IllegalStateException: registry flf:modpack_providers is frozen and cannot register mymod:pack (register from the mod's onInitialize)` | Same as above, but the mod uses the throwing registration method | Ask the author to register during initialization |
+| Entries from one mod overwrite each other | `java.lang.IllegalArgumentException: registry flf:ui_categories already contains id mymod:page` | The same mod registered one ID twice | Change the ID; different mods do not collide |
+| Clicking a sidebar button does nothing | `[FLF-UIApi] failed to open page, not registered: mymod:page` | The page ID is not registered, or the button and page IDs differ | Align `registerPage` and `registerPageButton` |
+
+A fixed diagnostic order helps: check for `[FLF]` lines, then the freeze count, then the registration lines of the affected mod, and only then suspect the UI. That separates "not loaded" from "loaded but failed to register".
+
+## 14. FAQ
+
+**1. Is FLF API a launcher?** No. It is an extension layer running inside HMCL; users still see the HMCL interface, and FLF API only lets mods extend it through stable interfaces.
+
+**2. Do I need to install it manually?** Usually not. FLFHMCLauncher and modpacks install it together with everything else; you only place jars yourself for manual deployments or custom instances.
+
+**3. Nothing changed after installing. Is it broken?** Not necessarily. The API produces no UI on its own and features come from mods; with core and the UI API installed you should at least see FLFHMCL Startup under Settings -> General.
+
+**4. Can I install only core?** Yes. Core provides events, registries, tasks, and game models; mods that need a domain module will fail to load or lose their entry points.
+
+**5. Can I install only the UI API?** No. The UI API declares a dependency on core, so Fabric refuses to load it and logs a missing `flf-api` dependency.
+
+**6. Can old and new versions sit in `mods/` together?** No. Two jars with the same mod ID are rejected by Fabric; upgrades and rollbacks must replace the whole set and remove old files.
+
+**7. Is "registries frozen" in the log an error?** No, it is the normal state after mod initialization, when registries become read-only. The entries to worry about are later ones such as "is frozen, ignoring" and "already contains id".
+
+**8. What if mods break after uninstalling or rolling back?** Removing FLF API takes away the runtime foundation of every mod that depends on it; either remove those mods as well or restore a backup that contains the complete API.
+
+## 15. Security and privacy
+
+FLF API makes no network requests and collects no telemetry. It only loads mods locally, maintains registries, writes logs, and keeps a small configuration file.
+
+The responsibility boundary matters:
+
+- **Network activity comes from business mods.** Downloads, sign-in, and modpack installation are initiated by the mods that register those capabilities; enable third-party sources only when you trust them.
+- **Credentials are not managed by the API.** The API only registers account types and bridges them; HMCL's account system stores credentials, and mods must not write passwords or tokens to logs.
+- **Logs may contain private data.** Account display names, instance paths, and download URLs all appear there; trim them before sharing.
+- **Mods run with full process permissions.** FLF API is not a sandbox, so install only code you trust.
+- **Configuration stays local.** `.flfhmcl/config/flfhmcl.json` only stores the early loading language and window backend; you can delete it and the next launch recreates defaults.
+- **Check the source.** Compare jar names and four-part versions with this page to avoid repackaged look-alikes.
+
+## 16. Glossary
+
+| Term | Meaning |
+|---|---|
+| HMCL | The launcher itself, the program FLF API extends |
+| FLFHMCL | The environment component that runs HMCL on Fabric, including the agent and launch contract |
+| Agent | The jar injected through `-javaagent`, responsible for class loading, built-in mod registration, and JavaFX setup |
+| Core module | `flf-api`, providing the event bus, registries, tasks, and game models |
+| Domain module | account, download, launch, modpack, and ui, each depending only on core |
+| Mod ID | The `id` in `fabric.mod.json`, also the source of the registration namespace |
+| Namespaced ID | An identifier of the form `modId:path`, such as `mymod:demo` |
+| Registry | An ordered, freezable extension table such as `flf:account_types` |
+| Freeze | After all mods initialize, registries become read-only; later registrations fail or are ignored |
+| Event bus | Typed events with priority ordering and cancellation results |
+| Location ID and slot | `hmcl:settings.download` and `hmcl:settings.download.content`, used to locate pages and insertion points |
+| Four-part version | `FLFAPI-major.FLFAPI-minor.FLFHMCL-major.HMCL-minor`, followed by every jar on this page |
