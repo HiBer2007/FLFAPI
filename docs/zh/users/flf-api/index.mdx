@@ -11,7 +11,12 @@ FLF API 是 HMCL 的稳定扩展层。它本身不是一个面向玩家的启动
 
 对普通用户来说，最重要的结论只有一句：**FLF API 是很多 FLF 生态模组的运行基础，核心模块必须存在；具体功能由你安装的模组决定。** 本文说明它是什么、由哪些模块组成、怎样确认它已经工作，以及遇到版本问题时应该看哪里。
 
-> 📷 配图建议：一张分层图，从上到下为“业务模组 → FLF API 模块 → HMCL 适配层 → HMCL”，旁边标注“稳定接口”和“内部实现”的边界。（待补图）
+```mermaid
+graph TD
+  BIZ["业务模组"] -->|"只调用公开接口"| API["FLF API 稳定接口<br/>事件总线 / 注册表 / UI / Account / Download / Launch / Modpack"]
+  API -->|"边界：HMCL 内部变化只影响到这里"| ADAPTER["FLF API 适配层<br/>Agent 注入与 Mixin 挂接"]
+  ADAPTER --> HMCL["HMCL 内部实现"]
+```
 
 ## 一、为什么需要 FLF API
 
@@ -44,7 +49,23 @@ FLF API 的作用就是在 HMCL 内部实现外面加一层稳定抽象：
 
 模块之间不是完全独立的：UI API、Account、Download、Launch、Modpack 都依赖核心。只装子模块而不装核心，通常会在启动阶段直接报“缺少依赖”。
 
-> 📷 配图建议：模块依赖图，核心在中心，五个领域模块指向核心，业务模组指向需要的模块。（待补图）
+```mermaid
+graph TD
+  CORE["flf-api 核心<br/>事件总线 / 注册表 / 任务 / 游戏模型"]
+  UI["flf-ui-api"]
+  ACC["flf-api-account"]
+  DLP["flf-api-download"]
+  LCH["flf-api-launch"]
+  MPK["flf-api-modpack"]
+  UI --> CORE
+  ACC --> CORE
+  DLP --> CORE
+  LCH --> CORE
+  MPK --> CORE
+  MOD["业务模组"] -->|"按需依赖"| UI
+  MOD -->|"按需依赖"| ACC
+  MOD -->|"按需依赖"| LCH
+```
 
 ## 三、安装与验证
 
@@ -168,7 +189,15 @@ FLFHMCL Agent（FLFHMCL-2.1.8.jar，-javaagent 注入）
 - **`flf-test`、`flf-test-two` 不属于发布集**，只在开发环境验证 API，普通用户不需要安装。
 - **Agent 不是 FLF API 的模块**，它负责以 Fabric 方式启动 HMCL；没有 agent，上面所有 jar 都不会被加载。
 
-> 📷 配图建议：`mods` 目录截图，六个 FLF API jar 与一个业务模组 jar 并列，文件名和版本号清晰可读。（待补图）
+```mermaid
+graph TD
+  A["确认 agent<br/>runtime/agents/FLFHMCL-2.1.8.jar 存在"] --> B{"jar 放在启动器工作目录的 mods/ 下"}
+  B -->|"否：放进了 .minecraft/mods"| B1["Fabric 不会加载，日志没有 [FLF] 行"]
+  B -->|"是"| C{"核心与所需领域模块同批齐全"}
+  C -->|"只有领域模块"| C1["依赖解析阶段失败，进不了主界面"]
+  C -->|"齐全"| D["启动 HMCL，搜索 [FLF]"]
+  D --> E["读到 已就绪、注册表已冻结、UI 就绪"]
+```
 
 ## 十、安装验证：分步与日志
 
@@ -221,7 +250,18 @@ FLFHMCL Agent（FLFHMCL-2.1.8.jar，-javaagent 注入）
 - 日志里没有 `NoClassDefFoundError`、`Mixin apply failed`、`已冻结，忽略`、`已存在 id`；
 - 冻结的注册表数量与安装的模块数量对得上。
 
-> 📷 配图建议：日志窗口截图，高亮 `[FLF] flf-api ... 已就绪`、`注册表已冻结`、`UI 就绪`、`侧栏注入完成` 四行。（待补图）
+```mermaid
+graph TD
+  S["打开日志，搜索 [FLF]"] --> Q1{"日志里有 [FLF] 行"}
+  Q1 -->|"没有"| R1["agent 未加载，或核心不在 mods/"]
+  Q1 -->|"有"| Q2{"出现 注册表已冻结"}
+  Q2 -->|"没有"| R2["agent 与核心不是同一批，冻结钩子没被调用"]
+  Q2 -->|"有"| Q3{"冻结数量等于已装模块数"}
+  Q3 -->|"偏少"| R3["只装了核心，缺领域模块"]
+  Q3 -->|"相符"| Q4{"出现 UI 就绪 与 侧栏注入完成"}
+  Q4 -->|"没有"| R4["UI API 未装，或模组没有注册分类"]
+  Q4 -->|"有"| R5["安装正常，剩下的问题属于业务模组自身"]
+```
 
 ## 十一、可见功能目录
 
@@ -246,7 +286,16 @@ FLF API 不自带游戏功能，也不创建"FLF 页面"。下表回答两个问
 - 页面、按钮与图标名称由模组决定，用分组标题区分来源；
 - `hmcl:settings.download` 这类位置 ID 供模组定位页面，不是给用户看的，通常只出现在日志和文档里。
 
-> 📷 配图建议：设置 → 通用 页面截图，箭头指向最下方的「FLFHMCL 启动设置」分组。（待补图）
+```mermaid
+graph LR
+  CORE["核心 flf-api"] --> S1["日志里的 注册表已冻结 与任务按钮"]
+  UI["flf-ui-api"] --> S2["主界面侧栏的分类与自定义页面"]
+  UI --> S3["设置 → 通用 最下方的 FLFHMCL 启动设置"]
+  ACC["flf-api-account"] --> S4["添加账户页里的新账户类型"]
+  DLP["flf-api-download"] --> S5["下载页与 设置 → 下载 的下载源"]
+  LCH["flf-api-launch"] --> S6["启动时的环境变量与 JVM 参数"]
+  MPK["flf-api-modpack"] --> S7["整合包导入页与导出向导"]
+```
 
 ## 十二、版本兼容、升级与回滚
 

@@ -11,7 +11,22 @@ FLF API 是独立项目，不是 FLFHMCL 的可选附属物。整合包作者必
 
 本文从整合包作者视角说明：选哪些模块、怎样写依赖、怎样打包、怎样测试，以及版本变化时如何迁移。
 
-> 📷 配图建议：一张整合包依赖图，中心是 flf-api 核心，外圈是 UI/Account/Download/Launch/Modpack，业务模组用箭头指向所需模块。（待补图）
+```mermaid
+graph TD
+  PACK["整合包"] --> CORE["flf-api 核心<br/>必需"]
+  PACK -.->|"要加侧栏、页面、设置区"| UI["flf-ui-api"]
+  PACK -.->|"要注册账户类型"| ACC["flf-api-account"]
+  PACK -.->|"要自定义下载源"| DLP["flf-api-download"]
+  PACK -.->|"要注入环境变量或 JVM 参数"| LCH["flf-api-launch"]
+  PACK -.->|"要自定义整合包类型"| MPK["flf-api-modpack"]
+  UI --> CORE
+  ACC --> CORE
+  DLP --> CORE
+  LCH --> CORE
+  MPK --> CORE
+  BIZ["业务模组"] --> CORE
+  BIZ -.->|"按需再连领域模块"| UI
+```
 
 ## 一、为什么必须显式管理
 
@@ -265,7 +280,17 @@ mods/
 - 重复的常见来源有三个：升级时只覆盖核心忘了删旧版；把同一个 jar 同时放进启动器 `mods/` 与实例 `.minecraft/mods`；把示例测试模组当业务模组打包。
 - 测试模组包含账户、整合包、启动策略、下载源的演示注册，放进整合包会污染注册表数量，用户还会看到无意义的侧栏与页面，必须排除。
 
-> 📷 配图建议：整合包 `mods/` 目录截图，六个平台 jar 与一个业务 jar，文件名与版本号清晰可读，目录里没有 `flf-test`。（待补图）
+```mermaid
+graph TD
+  BATCH["准备一个 jar 批次"] --> SAME{"六个平台 jar 的后两段一致？"}
+  SAME -->|"否"| REBATCH["整套换成同一批次，不要只换核心或只换 UI"]
+  REBATCH --> SAME
+  SAME -->|"是"| CLEAN["删掉旧版残留，保证每个 mod id 只有一份"]
+  CLEAN --> FILTER["排除 -sources、-javadoc、-dev 与 flf-test-*"]
+  FILTER --> PLACE["放进启动器工作目录的 mods/"]
+  PLACE --> AGENT["确认 runtime/agents/FLFHMCL-2.1.8.jar 存在"]
+  AGENT --> CHECK["启动一次，核对日志里的 [FLF] 行与模组列表"]
+```
 
 ## 六、UI 与语言
 
@@ -306,7 +331,18 @@ public final class PackSettings {
 - 同一个标题可以登记多次，内容会依次追加；注册后没有移除接口，卸载模组后该分组随模组一起消失。
 - 验证方式：打开“设置 → 通用”或游戏设置，滚到最下方；开发期装了 `flf-test` 时，`-Dflf.test.openSettings=true` 会在启动后立即构建设置页。
 
-> 📷 配图建议：“设置 → 通用”页面最下方，业务模组追加的分组标题与卡片内容。（待补图）
+```mermaid
+sequenceDiagram
+  participant M as 业务模组
+  participant A as FLFHMCLUIApi
+  participant P as 设置页
+  M->>A: registerSettingsSection(SettingsArea.GAME, 标题, Supplier)
+  A->>A: 登记分组，同一标题可登记多次
+  P->>A: 构建设置页时取回已登记分组
+  A->>P: 按登记顺序追加到页面末尾
+  P-->>M: 调用 Supplier 生成卡片内容
+  Note over P: 只追加到末尾，不插入 HMCL 原生分组之间
+```
 
 ## 七、启动环境注入
 
@@ -412,7 +448,17 @@ Modpack API 允许注册新的整合包格式。对整合包作者意味着：
 
 每一行都要在目标 HMCL 线上各跑一次；3.14 到 3.16 用对应批次，不能用 3.17 批次代替。测试时记录三样东西：HMCL 版本、六个 jar 的完整文件名、日志里的 `[FLF] flf-api ... 已就绪` 行，回滚时按这三样还原。
 
-> 📷 配图建议：日志窗口截图，同时高亮 `flf-api ... 已就绪`、`注册表已冻结`、`UI 就绪`、`检测到重复 mod id` 四种行。（待补图）
+```mermaid
+graph TD
+  LINE["选定目标 HMCL 线：3.14 / 3.15 / 3.16 / 3.17"] --> BATCH["取该线对应的整套 jar"]
+  BATCH --> RUN["按验收矩阵逐行启动"]
+  RUN --> OK{"四类日志都符合预期？"}
+  OK -->|"否"| DIAG["定位：缺依赖、重复 mod id、跨线混装"]
+  DIAG --> FIX["改配置后只重跑该行"]
+  FIX --> RUN
+  OK -->|"是"| RECORD["记录 HMCL 版本、六个 jar 文件名、[FLF] 已就绪 行"]
+  RECORD --> NEXT["换下一条 HMCL 线"]
+```
 
 ## 十、迁移
 
@@ -465,6 +511,15 @@ Modpack API 允许注册新的整合包格式。对整合包作者意味着：
 | `未注册的侧栏分类: my-category（请先调用 registerCategory）` | 注册顺序错 | 先注册分类，再注册按钮或页面按钮 |
 | `HMCLGameProvider: 检测到重复 mod id，已跳过: flf-api` | 同 id 两份 | 删旧 jar，确认没有同时在实例目录投放 |
 
-> 📷 配图建议：整合包模组目录中 FLF API 核心与子模块成套排列的截图。（待补图）
+```mermaid
+graph LR
+  IMP["列出所有 org.jackhuang.hmcl.* import"] --> STABLE["换成 FLF API 的稳定类型"]
+  STABLE --> EVENT["用事件与注册表替代直接改 UI 或 HMCL 静态表"]
+  EVENT --> DECL["fabric.mod.json 声明模块依赖，environment 写 client"]
+  DECL --> THIN["业务 jar 改瘦包，HMCL 与 JavaFX 依赖转 compileOnly"]
+  THIN --> MATRIX{"3.14 至 3.17 各启动一次"}
+  MATRIX -->|"出现 was not found 或 NoSuchMethodError"| STABLE
+  MATRIX -->|"全部通过"| UNINSTALL["删掉业务 jar，确认启动器仍能启动、注册表数量回落"]
+```
 
 > 本文只覆盖 FLF API。NSum Bridge、SSO 等业务模组有各自的项目与文档，不在本整合包指南范围内。

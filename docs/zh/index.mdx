@@ -5,6 +5,16 @@ description: FLF API 用户、整合包作者与开发者文档入口。
 
 # FLF API 中文文档
 
+```mermaid
+flowchart LR
+    U["用户"] --> M["模块选择 / 安装验证"]
+    U --> P["整合包作者"]
+    P --> D["依赖声明 / 版本矩阵"]
+    D --> V["开发者"]
+    V --> E["事件 / 注册表 / Task"]
+    V --> F["UI / Account / Download / Launch / Modpack"]
+```
+
 - [用户指南](/zh/users/flf-api)
 - [整合包作者指南](/zh/pack-authors/flf-api)
 - [开发者文档](/zh/developers/flf-api)

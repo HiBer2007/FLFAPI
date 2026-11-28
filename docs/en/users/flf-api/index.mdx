@@ -11,7 +11,12 @@ FLF API is the stable extension layer for HMCL. It is not a player-facing launch
 
 For ordinary users, the key point is simple: **FLF API is the runtime foundation for many FLF ecosystem mods. The core module must be present; the features you see come from the mods you install.** This page explains what it is, which modules exist, how to verify that it works, and where to look when versions do not match.
 
-> 📷 Suggested image: a layered diagram showing "business mods → FLF API modules → HMCL adapter → HMCL", with the boundary between stable interfaces and internal implementation marked. (image pending)
+```mermaid
+graph TD
+  BIZ["Business mods"] -->|"public interfaces only"| API["FLF API stable interfaces<br/>event bus / registries / UI / Account / Download / Launch / Modpack"]
+  API -->|"boundary: HMCL internal changes stop here"| ADAPTER["FLF API adapter<br/>agent injection and Mixin hooks"]
+  ADAPTER --> HMCL["HMCL internals"]
+```
 
 ## 1. Why FLF API exists
 
@@ -44,7 +49,23 @@ This layer does not promise that nothing will ever change. It promises that **ch
 
 The modules are not fully independent: UI API, Account, Download, Launch, and Modpack all depend on core. Installing a domain module without core usually fails during startup with a missing dependency.
 
-> 📷 Suggested image: module dependency graph with core in the center, five domain modules around it, and business mods pointing at the modules they need. (image pending)
+```mermaid
+graph TD
+  CORE["flf-api core<br/>event bus / registries / tasks / game models"]
+  UI["flf-ui-api"]
+  ACC["flf-api-account"]
+  DLP["flf-api-download"]
+  LCH["flf-api-launch"]
+  MPK["flf-api-modpack"]
+  UI --> CORE
+  ACC --> CORE
+  DLP --> CORE
+  LCH --> CORE
+  MPK --> CORE
+  MOD["Business mods"] -->|"depends as needed"| UI
+  MOD -->|"depends as needed"| ACC
+  MOD -->|"depends as needed"| LCH
+```
 
 ## 3. Installation and verification
 
@@ -168,7 +189,15 @@ Three points deserve attention:
 - **`flf-test` and `flf-test-two` are not part of a release.** They only validate the API during development and should not be installed by end users.
 - **The agent is not a FLF API module.** It starts HMCL through Fabric; without it, none of the jars above are loaded.
 
-> 📷 Suggested image: a screenshot of the `mods` directory with the six FLF API jars and one business mod jar side by side, file names and versions readable. (image pending)
+```mermaid
+graph TD
+  A["Confirm the agent<br/>runtime/agents/FLFHMCL-2.1.8.jar exists"] --> B{"jars placed in mods/ of the launcher working directory"}
+  B -->|"no: put into .minecraft/mods"| B1["Fabric never loads them, so the log has no [FLF] lines"]
+  B -->|"yes"| C{"core and the needed domain modules are one batch"}
+  C -->|"domain modules only"| C1["dependency resolution fails and the main window never opens"]
+  C -->|"complete"| D["start HMCL and search for [FLF]"]
+  D --> E["ready, registries frozen, and UI ready lines appear"]
+```
 
 ## 10. Installation and verification: steps and logs
 
@@ -223,7 +252,18 @@ Log text is translated in this guide; the launcher prints these lines in its own
 - The log has no `NoClassDefFoundError`, `Mixin apply failed`, `is frozen, ignoring`, or `already exists` entries.
 - The number of frozen registries matches the number of installed modules.
 
-> 📷 Suggested image: a log window screenshot with `[FLF] flf-api ... ready`, `registries frozen`, `UI ready`, and `sidebar injected` highlighted. (image pending)
+```mermaid
+graph TD
+  S["Open the log and search for [FLF]"] --> Q1{"any [FLF] lines"}
+  Q1 -->|"none"| R1["agent not loaded, or core missing from mods/"]
+  Q1 -->|"present"| Q2{"registries frozen appears"}
+  Q2 -->|"missing"| R2["agent and core are not one batch, so the freeze hook never ran"]
+  Q2 -->|"present"| Q3{"freeze count matches installed modules"}
+  Q3 -->|"too low"| R3["core alone is installed, domain modules are missing"]
+  Q3 -->|"matches"| Q4{"UI ready and sidebar injected appear"}
+  Q4 -->|"missing"| R4["UI API not installed, or the mod registers no category"]
+  Q4 -->|"present"| R5["installation is correct, remaining issues belong to the business mod"]
+```
 
 ## 11. Visible feature catalog
 
@@ -248,7 +288,16 @@ Other conventions:
 - Page, button, and icon names belong to the mod that adds them, so use category titles to tell entries apart.
 - Location IDs such as `hmcl:settings.download` exist for mods to locate pages; they are not user-facing and normally appear only in logs and documentation.
 
-> 📷 Suggested image: a Settings -> General screenshot with an arrow pointing at the FLFHMCL Startup group at the bottom. (image pending)
+```mermaid
+graph LR
+  CORE["flf-api core"] --> S1["registries frozen log line and the task button"]
+  UI["flf-ui-api"] --> S2["sidebar categories and custom pages in the main window"]
+  UI --> S3["FLFHMCL Startup at the bottom of Settings -> General"]
+  ACC["flf-api-account"] --> S4["new account types on the Add Account tabs"]
+  DLP["flf-api-download"] --> S5["download sources on the download page and in Settings -> Download"]
+  LCH["flf-api-launch"] --> S6["environment variables and JVM arguments at launch"]
+  MPK["flf-api-modpack"] --> S7["modpack import page and export wizard"]
+```
 
 ## 12. Version compatibility, upgrade, and rollback
 

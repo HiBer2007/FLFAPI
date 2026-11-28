@@ -9,7 +9,22 @@ toc: true
 
 FLF API 的目标是让运行在 HMCL 上的 Fabric mod 不直接依赖 HMCL 内部类。它提供事件、注册表和领域接口，把 HMCL 的版本差异收拢到适配层。本文按“先生命周期、再核心设施、再领域接口”的顺序展开。
 
-> 📷 配图建议：一张 FLF API 模块图，core 在中心，UI/Account/Download/Launch/Modpack 在两侧，Mixin 适配层连接 HMCL。（待补图）
+```mermaid
+graph TD
+    BIZ["业务 mod"] --> CORE["flf-api 核心<br/>事件 · 注册表 · 任务 · 游戏模型"]
+    CORE --> UI["flf-ui-api"]
+    CORE --> ACC["flf-api-account"]
+    CORE --> DLP["flf-api-download"]
+    CORE --> LCH["flf-api-launch"]
+    CORE --> MPK["flf-api-modpack"]
+    CORE --> ADAPTER["Mixin 适配层<br/>按 HMCL 3.14 至 3.17 分支"]
+    UI --> ADAPTER
+    ACC --> ADAPTER
+    DLP --> ADAPTER
+    LCH --> ADAPTER
+    MPK --> ADAPTER
+    ADAPTER --> HMCL["HMCL"]
+```
 
 ## 一、设计目标
 
@@ -52,7 +67,23 @@ FLF API 的目标是让运行在 HMCL 上的 Fabric mod 不直接依赖 HMCL 内
 
 注册表冻结后调用 `register` 会失败或抛异常。所有 UI、账户、下载源、启动策略、整合包类型都必须在冻结前注册。需要根据 HMCL 状态动态变化的内容，用事件/数据提供者，而不是在 UI_READY 后注册新条目。
 
-> 📷 配图建议：生命周期时序图，标注 onInitialize、UI_READY、registry freeze 和业务注册窗口。（待补图）
+```mermaid
+sequenceDiagram
+    participant F as Fabric Loader
+    participant A as flf-api 核心
+    participant B as 业务 mod
+    participant H as HMCL
+    Note over F,B: 注册窗口：从这里到全部入口点返回
+    F->>A: FLFApiModInitializer.onInitialize 初始化核心
+    F->>B: ModInitializer.onInitialize 注册条目与监听器
+    B->>A: 写入注册表并订阅事件
+    F->>A: 反射调用 FLFApi.onModsInitialized
+    A->>A: Registries.freezeAll 冻结全部注册表
+    A->>B: 广播 REGISTRIES_FROZEN，此后 register 抛异常
+    H->>A: RootPage 构造完成
+    A->>B: 广播 UI_READY，界面开始注入侧栏与页面
+    Note over A,H: 运行期只读：动态内容改用事件与数据提供器
+```
 
 ## 四、事件总线
 
@@ -262,7 +293,16 @@ graph TD
 
 五个领域注册表分属各 jar：`flf:account_types`、`flf:modpack_providers`、`flf:launch_strategies`、`flf:download_providers`、`flf:ui_categories`。只装核心 jar 时注册表数为 0，六个 jar 全装时为 5；启动日志里的「注册表已冻结（N 个注册表）」就是它们；没装某个领域 jar 时，不要去等对应的注册表出现。
 
-> 📷 配图建议：模块与注册表分布图，在每个领域 jar 旁标注它拥有的注册表 id 与依赖方向箭头。（待补图）
+```mermaid
+graph TD
+    BIZ["业务 mod<br/>只依赖真正用到的 jar"] --> CORE["flf-api 核心<br/>事件 · 注册表 · 任务 · 游戏模型"]
+    CORE --> UI["flf-ui-api<br/>flf:ui_categories"]
+    CORE --> ACC["flf-api-account<br/>flf:account_types"]
+    CORE --> DLP["flf-api-download<br/>flf:download_providers"]
+    CORE --> LCH["flf-api-launch<br/>flf:launch_strategies"]
+    CORE --> MPK["flf-api-modpack<br/>flf:modpack_providers"]
+    CORE -.->|"全部入口点返回后"| FRZ["Registries.freezeAll<br/>冻结后只读，六个 jar 全装共 5 个注册表"]
+```
 
 ## 十八、生命周期：从 Fabric 入口到注册表冻结
 
@@ -798,7 +838,18 @@ api.registerExecutor(Identifier.of("mymod", "apply"), ctx -> saveThreads(ctx.val
 
 所有注册方法都可以在任意线程调用，涉及界面的部分内部会切到 FX 线程；页面工厂、钩子、数据提供器、初始化器与执行器都在 FX 线程执行。容器解析会依次尝试滚动面板内容、`rootPane` 字段、居中区域与第一个纵向容器，暂时取不到时在 FX 队列里重试最多 80 个脉冲；登记了设置分组的页面重试上限更高。
 
-> 📷 配图建议：HMCL 侧栏中出现自定义分类与按钮、并打开由 mod 注册页面的截图，标注侧栏、页面标题与返回按钮。（待补图）
+```mermaid
+graph TD
+    ROOT["HMCL 主界面 RootPage"] --> SIDEBAR["侧栏<br/>registerCategory 追加分类"]
+    ROOT --> CONTENT["内容区<br/>当前显示的页面"]
+    SIDEBAR --> CAT["自定义分类<br/>hello"]
+    CAT --> BTN["页面按钮<br/>registerPageButton"]
+    BTN -->|"openPage 切换页面"| PAGE["mod 注册的页面<br/>modid:path"]
+    CONTENT --> PAGE
+    PAGE --> TITLE["页面标题"]
+    PAGE --> BODY["页面内容<br/>工厂每次打开调用一次"]
+    PAGE --> BACK["返回按钮<br/>回到进入前的页面"]
+```
 
 ## 二十八、适配与 Mixin 策略、HMCL 版本
 
@@ -908,7 +959,17 @@ public final class HelloMod implements ModInitializer {
 
 验证顺序：构建产出 jar，放进启动器的 `mods` 目录，启动后依次看到核心就绪、注册表冻结、界面就绪与侧栏注入四行日志；侧栏出现「Hello」分类与「打开 Hello 页面」按钮；点击按钮进入自绘页面并可以返回；刷新实例列表时任务面板出现一个名为 Hello 的短任务。
 
-> 📷 配图建议：hello mod 启动后的日志片段与侧栏截图并排，标出四行就绪日志与新增分类。（待补图）
+```mermaid
+graph TD
+    BUILD["构建产出 jar"] --> MODS["放进启动器的 mods 目录"]
+    MODS --> L1["就绪日志 1<br/>[FLF] flf-api 2.2.2.17 已就绪"]
+    L1 --> L2["就绪日志 2<br/>[FLF] 注册表已冻结（5 个注册表）"]
+    L2 --> L3["就绪日志 3<br/>[FLF] UI 就绪"]
+    L3 --> L4["就绪日志 4<br/>[FLF-UIApi] 侧栏注入完成 1 个分类"]
+    L4 --> CAT["侧栏出现 Hello 分类与打开 Hello 页面按钮"]
+    CAT --> PAGE["点击进入自绘页面，返回按钮回到原页面"]
+    PAGE --> TASK["刷新实例列表，任务面板出现 Hello 短任务"]
+```
 
 ## 三十一、测试矩阵
 

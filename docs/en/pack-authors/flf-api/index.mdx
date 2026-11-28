@@ -11,7 +11,22 @@ FLF API is an independent project, not an optional appendix to FLFHMCL. Modpack 
 
 This page covers module selection, dependency declarations, packaging, testing, and migration from a modpack author's perspective.
 
-> 📷 Suggested image: a modpack dependency graph with the flf-api core in the center, UI/Account/Download/Launch/Modpack around it, and business mods pointing to the modules they use. (image pending)
+```mermaid
+graph TD
+  PACK["Modpack"] --> CORE["flf-api core<br/>required"]
+  PACK -.->|"sidebar, pages, settings"| UI["flf-ui-api"]
+  PACK -.->|"account type registration"| ACC["flf-api-account"]
+  PACK -.->|"custom download sources"| DLP["flf-api-download"]
+  PACK -.->|"environment or JVM injection"| LCH["flf-api-launch"]
+  PACK -.->|"custom modpack types"| MPK["flf-api-modpack"]
+  UI --> CORE
+  ACC --> CORE
+  DLP --> CORE
+  LCH --> CORE
+  MPK --> CORE
+  BIZ["Business mods"] --> CORE
+  BIZ -.->|"as needed"| UI
+```
 
 ## 1. Why explicit management is required
 
@@ -265,7 +280,17 @@ Upgrade by replacing the whole directory, not file by file: move every old jar o
 - Duplicates usually come from three habits: overwriting the core during an upgrade but forgetting the old jar; placing the same jar in both the launcher `mods/` and an instance `.minecraft/mods`; packaging the sample test mods as business mods.
 - Test mods register demo accounts, modpack types, launch strategies, and download sources. Shipping them inflates the registry count and shows users meaningless sidebar entries and pages, so they must be excluded.
 
-> 📷 Suggested image: the pack's `mods/` directory with six platform jars and one business jar, file names and versions clearly readable, and no `flf-test` present. (image pending)
+```mermaid
+graph TD
+  BATCH["Prepare one jar batch"] --> SAME{"Do all six platform jars share the last two segments?"}
+  SAME -->|"no"| REBATCH["Replace the whole set; never swap only the core or only the UI"]
+  REBATCH --> SAME
+  SAME -->|"yes"| CLEAN["Remove stale versions so each mod ID appears once"]
+  CLEAN --> FILTER["Exclude -sources, -javadoc, -dev, and flf-test-*"]
+  FILTER --> PLACE["Place them in the launcher working directory mods/"]
+  PLACE --> AGENT["Confirm runtime/agents/FLFHMCL-2.1.8.jar is present"]
+  AGENT --> CHECK["Start once and verify the [FLF] lines and the mod list"]
+```
 
 ## 6. UI and language
 
@@ -305,7 +330,18 @@ public final class PackSettings {
 - A title written as an i18n key is translated when possible; otherwise the raw key is shown.
 - Verify by opening Settings → General or the game settings and scrolling to the bottom. During development with `flf-test` installed, `-Dflf.test.openSettings=true` builds the settings page immediately after startup.
 
-> 📷 Suggested image: the bottom of the Settings → General page showing the section title and card added by a business mod. (image pending)
+```mermaid
+sequenceDiagram
+  participant M as Business mod
+  participant A as FLFHMCLUIApi
+  participant P as Settings page
+  M->>A: registerSettingsSection(SettingsArea.GAME, title, Supplier)
+  A->>A: record the section; one title may be registered more than once
+  P->>A: read back the registered sections when the page is built
+  A->>P: append them to the end of the page in registration order
+  P-->>M: call the Supplier to build the card content
+  Note over P: append only, never between native HMCL sections
+```
 
 ## 7. Launch environment injection
 
@@ -411,7 +447,17 @@ Modpack API lets mods register new modpack formats. For pack authors this means:
 
 Run every row on the target HMCL line; 3.14 through 3.16 need their own batch and cannot be replaced by the 3.17 one. Record three things per test: the HMCL version, the full names of the six jars, and the `[FLF] flf-api ... ready` log line, so a rollback can restore exactly that state.
 
-> 📷 Suggested image: the log window with four highlighted lines: `flf-api ... ready`, `registries frozen`, `UI ready`, and `duplicate mod id detected`. (image pending)
+```mermaid
+graph TD
+  LINE["Pick the target HMCL line: 3.14 / 3.15 / 3.16 / 3.17"] --> BATCH["Take that line's full jar set"]
+  BATCH --> RUN["Start once per acceptance row"]
+  RUN --> OK{"Do all four log lines match?"}
+  OK -->|"no"| DIAG["Diagnose: missing dependency, duplicate mod ID, cross-line mix"]
+  DIAG --> FIX["Fix the config and re-run that row only"]
+  FIX --> RUN
+  OK -->|"yes"| RECORD["Record the HMCL version, the six jar names, and the [FLF] ready line"]
+  RECORD --> NEXT["Move to the next HMCL line"]
+```
 
 ## 10. Migration
 
@@ -464,6 +510,15 @@ Fabric quotes below come from the English message bundle; FLF's own log lines ar
 | `Unregistered sidebar category: my-category (call registerCategory first)` | Wrong registration order | Register the category before buttons or page buttons |
 | `HMCLGameProvider: duplicate mod id detected, skipping: flf-api` | Two copies of one ID | Delete the old jar and check the instance directory |
 
-> 📷 Suggested image: FLF API core and submodules arranged as a matched set in a modpack directory. (image pending)
+```mermaid
+graph LR
+  IMP["List every org.jackhuang.hmcl.* import"] --> STABLE["Replace it with stable FLF API types"]
+  STABLE --> EVENT["Use events and registries instead of mutating UI or HMCL static tables"]
+  EVENT --> DECL["Declare module dependencies in fabric.mod.json and set environment to client"]
+  DECL --> THIN["Keep the business jar thin; move HMCL and JavaFX to compileOnly"]
+  THIN --> MATRIX{"Start once on each of 3.14 through 3.17"}
+  MATRIX -->|"was not found or NoSuchMethodError appears"| STABLE
+  MATRIX -->|"all pass"| UNINSTALL["Delete the business jar and confirm the launcher still starts and the registry count drops"]
+```
 
 > This page covers FLF API only. NSum Bridge, SSO, and other business mods have their own projects and documentation and are outside this guide.

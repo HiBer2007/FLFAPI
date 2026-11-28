@@ -5,6 +5,16 @@ description: Entry points for users, modpack authors, and developers.
 
 # FLF API Documentation
 
+```mermaid
+flowchart LR
+    U["Users"] --> M["Module choice / Install verification"]
+    U --> P["Modpack Authors"]
+    P --> D["Dependency declarations / Version matrix"]
+    D --> V["Developers"]
+    V --> E["Events / Registry / Task"]
+    V --> F["UI / Account / Download / Launch / Modpack"]
+```
+
 - [User guide](/en/users/flf-api)
 - [Modpack authors](/en/pack-authors/flf-api)
 - [Developers](/en/developers/flf-api)

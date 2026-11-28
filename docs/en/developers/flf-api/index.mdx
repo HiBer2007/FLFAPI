@@ -9,7 +9,22 @@ toc: true
 
 FLF API exists so Fabric mods running inside HMCL do not depend directly on HMCL internals. It provides events, registries, and domain interfaces, while version differences are absorbed by adapters. This page proceeds from lifecycle to core facilities to domain APIs.
 
-> 📷 Suggested image: an FLF API module diagram with core in the center, UI/Account/Download/Launch/Modpack on the sides, and a Mixin adapter layer connecting to HMCL. (image pending)
+```mermaid
+graph TD
+    BIZ["business mod"] --> CORE["flf-api core<br/>events, registries, tasks, game models"]
+    CORE --> UI["flf-ui-api"]
+    CORE --> ACC["flf-api-account"]
+    CORE --> DLP["flf-api-download"]
+    CORE --> LCH["flf-api-launch"]
+    CORE --> MPK["flf-api-modpack"]
+    CORE --> ADAPTER["Mixin adapter layer<br/>branched by HMCL 3.14 to 3.17"]
+    UI --> ADAPTER
+    ACC --> ADAPTER
+    DLP --> ADAPTER
+    LCH --> ADAPTER
+    MPK --> ADAPTER
+    ADAPTER --> HMCL["HMCL"]
+```
 
 ## 1. Design goals
 
@@ -52,7 +67,23 @@ The startup order is approximately:
 
 Calling `register` after the freeze fails or throws. All UI, account, download, launch, and modpack registrations must happen before the freeze. Content that changes with HMCL state should use events/data providers, not late registration.
 
-> 📷 Suggested image: lifecycle sequence diagram marking onInitialize, UI_READY, registry freeze, and the business registration window. (image pending)
+```mermaid
+sequenceDiagram
+    participant F as Fabric Loader
+    participant A as flf-api core
+    participant B as business mod
+    participant H as HMCL
+    Note over F,B: registration window opens here and closes when every entrypoint returns
+    F->>A: FLFApiModInitializer.onInitialize initializes core
+    F->>B: ModInitializer.onInitialize registers entries and listeners
+    B->>A: write registry entries and subscribe events
+    F->>A: reflectively call FLFApi.onModsInitialized
+    A->>A: Registries.freezeAll freezes every registry
+    A->>B: broadcast REGISTRIES_FROZEN, later register calls throw
+    H->>A: RootPage construction completes
+    A->>B: broadcast UI_READY, sidebar and page injection starts
+    Note over A,H: runtime is read only, dynamic content uses events and data providers
+```
 
 ## 4. Event bus
 
@@ -262,7 +293,16 @@ There is only one dependency direction: domain jars depend on core, core depends
 
 The five domain registries live in specific jars: `flf:account_types`, `flf:modpack_providers`, `flf:launch_strategies`, `flf:download_providers`, and `flf:ui_categories`. With only the core jar installed the registry count is 0; with all six jars it is 5. The startup log line that reports the frozen registry count refers to exactly these five. When a domain jar is absent, do not wait for its registry to appear.
 
-> 📷 Suggested image: a module and registry distribution diagram, annotating each domain jar with the registry id it owns and the dependency arrow direction. (image pending)
+```mermaid
+graph TD
+    BIZ["business mod<br/>depends only on the jars it uses"] --> CORE["flf-api core<br/>events, registries, tasks, game models"]
+    CORE --> UI["flf-ui-api<br/>flf:ui_categories"]
+    CORE --> ACC["flf-api-account<br/>flf:account_types"]
+    CORE --> DLP["flf-api-download<br/>flf:download_providers"]
+    CORE --> LCH["flf-api-launch<br/>flf:launch_strategies"]
+    CORE --> MPK["flf-api-modpack<br/>flf:modpack_providers"]
+    CORE -.->|"after every entrypoint returns"| FRZ["Registries.freezeAll<br/>read only afterwards, 5 registries with all six jars"]
+```
 
 ## 18. Lifecycle: from the Fabric entrypoint to the registry freeze
 
@@ -800,7 +840,18 @@ api.registerExecutor(Identifier.of("mymod", "apply"), ctx -> saveThreads(ctx.val
 
 Every registration method may be called from any thread; the parts that touch the interface switch to the FX thread internally. Page factories, hooks, data providers, initializers, and executors all run on the FX thread. Container resolution tries the scroll pane content, a `rootPane` field, the center area, and the first vertical container in turn, retrying on the FX queue for up to 80 pulses when the container is not ready yet; pages with registered settings sections get a higher retry budget.
 
-> 📷 Suggested image: a screenshot of HMCL with a custom sidebar category and button, and a page registered by the mod open, annotating the sidebar, page title, and back button. (image pending)
+```mermaid
+graph TD
+    ROOT["HMCL main window RootPage"] --> SIDEBAR["sidebar<br/>registerCategory appends a category"]
+    ROOT --> CONTENT["content area<br/>the page currently shown"]
+    SIDEBAR --> CAT["custom category<br/>hello"]
+    CAT --> BTN["page button<br/>registerPageButton"]
+    BTN -->|"openPage switches the page"| PAGE["page registered by the mod<br/>modid:path"]
+    CONTENT --> PAGE
+    PAGE --> TITLE["page title"]
+    PAGE --> BODY["page content<br/>factory runs once per open"]
+    PAGE --> BACK["back button<br/>returns to the previous page"]
+```
 
 ## 28. Adapters, Mixin strategy, HMCL versions
 
@@ -910,7 +961,17 @@ public final class HelloMod implements ModInitializer {
 
 Verification order: build the jar, drop it into the launcher `mods` directory, and watch for the four readiness lines in the startup log (core ready, registries frozen, UI ready, sidebar injected; the log text is localized by the launcher language, while ids stay literal). The sidebar then shows a Hello category and an "Open the Hello page" button; clicking it opens the mod page and the back button returns; refreshing the instance list shows a short task named Hello in the task pane.
 
-> 📷 Suggested image: the hello-mod startup log fragment next to a sidebar screenshot, marking the four readiness lines and the new category. (image pending)
+```mermaid
+graph TD
+    BUILD["build the jar"] --> MODS["drop it into the launcher mods directory"]
+    MODS --> L1["readiness line 1<br/>[FLF] flf-api 2.2.2.17 ready"]
+    L1 --> L2["readiness line 2<br/>[FLF] registries frozen, 5 registries"]
+    L2 --> L3["readiness line 3<br/>[FLF] UI ready"]
+    L3 --> L4["readiness line 4<br/>[FLF-UIApi] sidebar injection done, 1 category"]
+    L4 --> CAT["sidebar shows the Hello category and the open-page button"]
+    CAT --> PAGE["click opens the mod page, the back button returns"]
+    PAGE --> TASK["refresh the instance list, a short Hello task appears"]
+```
 
 ## 31. Test matrix
 
