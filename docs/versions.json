@@ -1,0 +1,26 @@
+{
+  "current": "2.2.2.17",
+  "versions": [
+    {
+      "id": "2.2.2.17",
+      "label": "FLF API 2.2.2.17",
+      "status": "current",
+      "ref": "main",
+      "docsPath": "docs",
+      "locales": ["zh", "en"]
+    },
+    {
+      "id": "2.1.2.17",
+      "label": "FLF API 2.1.2.17",
+      "status": "archived",
+      "ref": "docs-2.1.2.17",
+      "docsPath": "docs",
+      "locales": ["zh", "en"]
+    }
+  ],
+  "convention": {
+    "currentRef": "main",
+    "archiveRefPattern": "docs-<version>",
+    "semantics": "Historical versions are Git refs, never copied over current pages."
+  }
+}
